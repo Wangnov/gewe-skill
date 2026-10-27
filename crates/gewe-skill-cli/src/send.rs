@@ -746,7 +746,7 @@ fn link_plan(
     if !is_http_url(&url) {
         return Err("--url 需要 http(s) 链接".into());
     }
-    let thumb = media_arg(thumb, "thumb.jpg", "--thumb")?;
+    let thumb = media_arg(thumb, "thumb.png", "--thumb")?;
     Ok(Plan::new("link", "postLink", to)
         .field("linkUrl", url)
         .field("title", title.clone())
@@ -783,15 +783,15 @@ fn voice_plan(to: &Target, silk: Vec<u8>, ms: u64) -> Plan {
 
 fn video_plan(to: &Target, input: &str, thumb: Option<&str>) -> SendResult<Plan> {
     let thumb = thumb
-        .map(|value| media_arg(value, "thumb.jpg", "--thumb"))
+        .map(|value| media_arg(value, "thumb.png", "--thumb"))
         .transpose()?;
     let input = read_input(input)?;
     let (seconds, generated) = prepare_video(&input.bytes, thumb.is_none())?;
     let thumb = thumb
         .or_else(|| {
             generated.map(|bytes| Media::Upload {
-                name: "thumb.jpg".to_string(),
-                content_type: "image/jpeg".to_string(),
+                name: "thumb.png".to_string(),
+                content_type: "image/png".to_string(),
                 bytes,
             })
         })
@@ -1024,7 +1024,9 @@ fn pick_in_tiers<'a>(input: &str, tiers: &[Vec<&'a IdentityMatch>]) -> Pick<'a> 
 }
 
 /// An exact group name wins over a namesake contact, as in the read path. People are contacts,
-/// plus room members that already have a private chat (only probed with `--dm`).
+/// plus room members that already have a private chat (only probed with `--dm`). With an explicit
+/// `--dm`, room members seen only in groups form a last tier, so a named friend without chat
+/// history is still reachable while an unflagged name never lands in a stranger's private chat.
 fn pick_target<'a>(
     input: &str,
     candidates: &'a [IdentityMatch],
@@ -1045,7 +1047,15 @@ fn pick_target<'a>(
     match hint {
         Hint::Any => pick_in_tiers(input, &[rooms, people]),
         Hint::Group => pick_in_tiers(input, &[rooms]),
-        Hint::Dm => pick_in_tiers(input, &[people]),
+        Hint::Dm => {
+            let members = candidates
+                .iter()
+                .filter(|item| {
+                    item.entity_type == "chatroom_member" && !private_ids.contains(&item.entity_id)
+                })
+                .collect::<Vec<_>>();
+            pick_in_tiers(input, &[people, members])
+        }
     }
 }
 
@@ -1063,10 +1073,20 @@ fn unresolved(
             ),
             items,
         ),
-        Pick::One(_) | Pick::Missing => (
-            format!("没有找到{what}「{input}」，未发送"),
-            fallback.iter().collect(),
-        ),
+        Pick::One(_) | Pick::Missing => {
+            let only_in_rooms = fallback
+                .iter()
+                .any(|item| item.entity_type == "chatroom_member" && is_exact(input, item));
+            let hint = if only_in_rooms {
+                "；此人只在群里出现过，确认是好友后加 --dm 或改用 ID"
+            } else {
+                ""
+            };
+            (
+                format!("没有找到{what}「{input}」，未发送{hint}"),
+                fallback.iter().collect(),
+            )
+        }
     };
     let candidates = items
         .into_iter()
@@ -1692,10 +1712,11 @@ fn prepare_video(bytes: &[u8], want_thumb: bool) -> SendResult<(u64, Option<Vec<
     Ok((seconds, thumb))
 }
 
-/// One JPEG frame with the long side at most 480 px. Half a second in skips the black
-/// first frame many encoders emit; very short clips use the first frame.
+/// One PNG frame with the long side at most 480 px; GeWe's postVideo rejects JPEG thumbnails
+/// (checked 2026-10-27). Half a second in skips the black first frame many encoders emit; very
+/// short clips use the first frame.
 fn video_thumbnail(scratch: &Scratch, input: &Path, seconds: u64) -> SendResult<Vec<u8>> {
-    let output = scratch.path("thumb.jpg");
+    let output = scratch.path("thumb.png");
     let offsets: &[&str] = if seconds >= 2 { &["0.5", "0"] } else { &["0"] };
     let mut last_error = None;
     for offset in offsets {
@@ -1716,8 +1737,6 @@ fn video_thumbnail(scratch: &Scratch, input: &Path, seconds: u64) -> SendResult<
             "1",
             "-vf",
             "scale=w='min(480,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease",
-            "-q:v",
-            "3",
         ]));
         ffmpeg.push(output.clone().into_os_string());
         match run_tool(&tool("GEWE_SKILL_FFMPEG_BIN", "ffmpeg"), &ffmpeg) {
@@ -2362,6 +2381,10 @@ mod tests {
                 &["wxid_test_member".to_string()],
                 Hint::Dm
             )),
+            Ok("wxid_test_member".to_string())
+        );
+        assert_eq!(
+            picked(pick_target("群友", &stranger, &[], Hint::Dm)),
             Ok("wxid_test_member".to_string())
         );
 

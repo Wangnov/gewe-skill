@@ -96,7 +96,8 @@ gewe send appmsg '测试好友' ./appmsg.xml
 gewe send forward '测试群' --message-key '<message_key>'
 ```
 
-- 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频不给缩略图时服务器截开头一帧。
+- 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频缩略图须是 PNG（GeWe 不收 JPEG），不给时服务器截开头一帧存为 PNG。
+- 只在群里出现过、没有私聊记录的人，按名字默认不发；确认是好友后加 `--dm`，或直接用 wxid。
 - 语音不是 SILK 时自动转码，超过 60 秒报错，`--truncate` 只发前 60 秒。`--at` 在该群成员里解析，正文缺 `@名字` 时自动补在开头，显示群名片或昵称，不用你的备注。
 - `forward` 复用原消息的微信 CDN 副本：图片、文件、视频、链接、小程序、文字、表情；小程序 XML 里没有封面链接时加 `--cover`。
 - 回执默认一行 JSON：`ok`、`kind`、`to`（显示名）、`to_wxid`、`msg_id`、`new_msg_id`（字符串）、`create_time`，文件类另有 `name`、`bytes`；`--format text` 给一行中文。失败退出码非零，JSON 为 `{"ok":false,"error":…}`，解析失败另带 `candidates`。
