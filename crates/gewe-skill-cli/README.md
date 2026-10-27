@@ -43,7 +43,7 @@ gewe sync attachment-repair --message-key '<message_key>' --wait-seconds 180
 
 定向 repair 只补建/重排该消息的任务，按消息同步，不改全局游标；默认总等待 180 秒，可设 1–600 秒。保护活跃 processing 租约，不重置 unavailable/purged/超限等终态。超时返回 status=timeout，edge 任务继续，已完成附件保留；稍后同键重试。需要新版 edge，不带消息键的旧全局 repair 保持原行为。
 
-包装命令只重定向附件下载和 sns export 的输出。同步命令 attachment-dir、维护游标和 ingest 输入文件仍是服务器路径，不能指定本机输入文件。
+包装命令重定向附件下载和 sns export 的输出；`send file|image|voice|video|appmsg` 的本机输入文件改经 SSH stdin 上传（file 自动补 `--name` 原文件名），`--thumb`、`--cover` 只接受 URL。同步命令 attachment-dir、维护游标和 ingest 输入文件仍是服务器路径，不能指定本机输入文件。发送用法见 `skills/gewe-skill/SKILL.md` 的“发送”。
 
 ## MIME 与朋友圈导出
 

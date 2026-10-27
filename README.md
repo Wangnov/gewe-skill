@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-当前实现重点服务于只读场景，让 Agent 能安全查看和分析微信消息，而不是直接替用户操作微信：
+当前实现重点服务于只读场景，让 Agent 能安全查看和分析微信消息；发送集中在一个需要用户明确授权的子命令里：
 
 - 通过 Cloudflare Workers 接收 GeWe 回调。
 - 将 V1/V2 回调统一规范化为共享结构。
@@ -16,18 +16,19 @@
 - 通过 CLI/API 查询消息、会话、群事件、身份记忆和附件。
 - 通过 GeWe 只读接口补全联系人、群资料、群成员和群名片索引。
 - 通过 GeWe 只读列表接口抓取好友朋友圈，入库后导出本地 AI 分析包；若置顶/个人页内容未出现在 GeWe `snsList` 中，会显式报告数据源限制。
-- 暂不开放微信发消息等写入或变更类 API。
+- 通过 `gewe-skill send` 发送文字、文件、图片、语音、视频、表情、链接、名片、小程序和 appmsg，转发已存消息并撤回；只在用户明确授权收件人和内容时使用。媒体经 edge 临时外发目录交给 GeWe，发完即删。
+- 其他微信写入或变更类 API（联系人、群管理、发朋友圈等）仍不开放。
 
 ## 项目组成
 
 | 组件 | 路径 | 作用 |
 | --- | --- | --- |
-| gewe-skill-edge | `apps/gewe-skill-edge` | Cloudflare Workers 边缘接入层和短期缓冲区 |
+| gewe-skill-edge | `apps/gewe-skill-edge` | Cloudflare Workers 边缘接入层、短期缓冲区和发送媒体的临时外发目录 |
 | gewe-skill-memory | `crates/gewe-skill-memory` | 持久化消息记忆服务和只读 API |
 | gewe-skill-client | `crates/gewe-skill-client` | 访问记忆服务的 Rust SDK |
 | gewe-skill-types | `crates/gewe-skill-types` | 共享 DTO 和规范化数据结构 |
 | gewe-skill-core | `crates/gewe-skill-core` | 回调规范化、事件解析和差异计算逻辑 |
-| gewe-skill-cli | `crates/gewe-skill-cli` | 面向 Agent 和 Computer Use 的 JSON 查询协议 CLI |
+| gewe-skill-cli | `crates/gewe-skill-cli` | 面向 Agent 和 Computer Use 的 JSON 查询与发送 CLI |
 | gewe-skill | `skills/gewe-skill` | 通用 Agent Skill 使用说明 |
 
 ## 快速开始
@@ -81,7 +82,7 @@ GeWe -> gewe-skill-edge -> Cloudflare D1/R2/Queue -> gewe-skill-memory -> Agent 
 
 ## Agent 使用方式
 
-任何支持 Markdown Skill 或指令文件的 Agent runtime，都可以安装或引用 `skills/gewe-skill/SKILL.md`。这个 Skill 默认以 CLI 为核心，并且保持只读。
+任何支持 Markdown Skill 或指令文件的 Agent runtime，都可以安装或引用 `skills/gewe-skill/SKILL.md`。这个 Skill 默认以 CLI 为核心，默认只读；发送只在用户明确授权时使用。
 
 安装 Markdown Skill 到通用本地目录：
 
@@ -112,13 +113,22 @@ gewe-skill --json chatrooms system-events --chatroom-id '<chatroom_id>' --limit 
 gewe-skill --json attachments download --sha256 '<sha256>' --output /tmp/gewe-attachment.bin
 ```
 
+发送（仅在用户明确授权收件人和内容时；拿不准先 `--dry-run`）：
+
+```bash
+gewe send text '<联系人或群名>' '<内容>' --dry-run
+gewe send file '<联系人或群名>' ./文件.pdf
+gewe send forward '<联系人或群名>' --message-key '<message_key>'
+gewe send revoke --last
+```
+
 ## 安全边界
 
 - 不要提交 GeWe token、回调密钥、边缘管理 token 或记忆服务 bearer token。
 - 将 GeWe 回调和本地微信数据库视为源证据。
 - 将 `gewe-skill-memory` 视为 Agent 可读取的记忆层。
 - 除非用户明确授权具体修复或删除动作，否则保持源数据不可变。
-- 未来如果加入微信写入类 API，应作为单独的、需要明确授权的能力面开放。
+- 微信发送只走 `send` 子命令，每次都需要用户明确授权具体收件人和内容；收件人不唯一时不发。其他写入或变更类 API 仍不开放，新增时同样作为单独的、需要明确授权的能力面。
 
 ## 文档
 

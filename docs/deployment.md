@@ -6,6 +6,34 @@
 
 MIME 回填单独使用 --mime-dry-run / --mime-apply；apply 前先 dry-run，普通上线不执行。定向附件 repair 需要新版 Worker，OCI 脚本不能替代 edge 上线。脚本必须经负责人放行再执行，本次仅本机编译与语法检查；完整交付说明见根目录 DELIVERY-2026-10-15.md。
 
+## 2026-10-27 发送能力上线
+
+发送需要三处更新，均须负责人放行后执行：
+
+1. edge：新增 `/admin/outbox` 与公开的 `/outbox/…`，cron 增加过期清理，无需新的 secret、绑定或迁移。
+
+   ```bash
+   cd apps/gewe-skill-edge && npm ci && npm run check && npm test
+   npx wrangler deploy --config wrangler.production.local.jsonc
+   ```
+
+2. 服务器工具：`ffmpeg`、`ffprobe`（发行版包即可，语音转码与视频时长、缩略图用），以及 `rust-silk`（GitHub release 资产 aarch64-unknown-linux-gnu）：
+
+   ```bash
+   v=v0.1.4; a=rust-silk-aarch64-unknown-linux-gnu.tar.xz
+   curl -fsSLO "https://github.com/Wangnov/rust-silk/releases/download/$v/$a"
+   curl -fsSLO "https://github.com/Wangnov/rust-silk/releases/download/$v/$a.sha256"
+   echo "$(cut -d' ' -f1 "$a.sha256")  $a" | sha256sum -c - && tar -xJf "$a"
+   sudo install -m 0755 rust-silk-aarch64-unknown-linux-gnu/rust-silk /usr/local/bin/rust-silk
+   command -v rust-silk ffmpeg ffprobe
+   ```
+
+   路径不在 PATH 时用 `GEWE_SKILL_SILK_BIN`、`GEWE_SKILL_FFMPEG_BIN`、`GEWE_SKILL_FFPROBE_BIN` 指定。
+
+3. CLI：`scripts/deploy-oci-2026-10-15.sh --build-only` 交叉编译后，经放行再 `--deploy`。远端 env 已有 GeWe token、app id、edge URL 与管理 token，发送直接复用；发送记录默认写在同步游标同目录的 `sent.jsonl`，可用 `GEWE_SKILL_SENT_LOG` 改。
+
+edge 未上线时，需要暂存本机媒体的发送会报“edge 还没有 /admin/outbox”；文字、表情、名片、转发、撤回以及只给 URL 的图片、链接、小程序不依赖 edge。本机 `~/.local/bin/gewe` 需重新安装 `scripts/gewe.sh` 才能把本机文件经 stdin 上传。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.

@@ -117,4 +117,34 @@ gewe sns export --contact '测试好友' --limit 50 -o ./朋友圈.md --format m
 gewe sns export --no-refresh --target-wxid 'wxid_test_friend' -o - --format jsonl
 ```
 
-sns export 默认刷新再导出，no-refresh 只导出已存记录；`-o -` 为纯文档 stdout，gewe 将指定输出路径落到本机。微信发消息等写操作不属于本次能力。
+sns export 默认刷新再导出，no-refresh 只导出已存记录；`-o -` 为纯文档 stdout，gewe 将指定输出路径落到本机。
+
+## 发送
+
+`gewe-skill send <kind> <to> …` 直接调用 GeWe `/gewe/v2/api/message/*`（头 `X-GEWE-TOKEN`，请求体注入 `appId`，`ret==200` 才算成功），不经过 memory 写接口；memory 只用于收件人解析和读取待转发消息。
+
+| 子命令 | GeWe 接口 | 说明 |
+| --- | --- | --- |
+| text | postText | 内容或 `-`（stdin）；群里 `--at`（可重复）、`--at-all` 填 ats，正文缺 `@名字` 时自动前置 |
+| file | postFile | 路径或 `-`；`--name` 为显示文件名，stdin 时必填 |
+| image | postImage | 路径、`-` 或 http(s) URL（URL 原样透传，不暂存） |
+| voice | postVoice | SILK 直接发，时长取 `--duration-ms` 或按 20 ms/包估算；其他音频经 ffmpeg 转 24 kHz 单声道 PCM，再 `rust-silk encode --tencent`；超过 60 秒报错，`--truncate` 截前 60 秒 |
+| video | postVideo | ffprobe 取时长（秒，向上取整）；无 `--thumb` 时 ffmpeg 截一帧 JPEG，长边不超过 480 |
+| emoji | postEmoji | `--md5 --size`，或 `--from-message` 从已存表情消息取 md5 与 len |
+| link | postLink | `--url --title [--desc] --thumb` |
+| card | postNameCard | 名片对象为 wxid 或好友名；nickName 默认取对方微信昵称（不用备注），可 `--nickname` |
+| miniapp | postMiniApp | `--mini-app-id --user-name --title --page-path --display-name --cover` |
+| appmsg | postAppMsg | appmsg 节点文件或 `-`，原样发送 |
+| forward | forwardImage / forwardFile / forwardVideo / forwardUrl / forwardMiniApp / postText / postEmoji | 按已存消息类型选择，复用原 XML，不重新上传；小程序封面取 XML 的 thumburl/tpthumburl 或 `--cover` |
+| revoke | revokeMsg | `--last` 或 `--msg-id --new-msg-id --create-time --to` |
+
+收件人：`wxid_*`、`gh_*`、`openim_*`、`*@openim`、`*@chatroom`、`filehelper` 视为 ID；其余调用 /api/identity/resolve。群名精确命中优先，其次精确命中的个人，都没有时要求候选唯一；`--group`、`--dm` 只在群或个人里选。不唯一或找不到时退出码 1，不发送，返回至多 5 个候选。
+
+媒体暂存：CLI 用 edge 管理 token 调 `PUT /admin/outbox?name=&ttl=600` 拿签名 URL，填入 GeWe 请求，GeWe 返回后不论成败都 `DELETE /admin/outbox?key=`；漏删的对象由 edge 每 10 分钟的 cron 按过期时间清理。接口细节见 `apps/gewe-skill-edge/README.md`。
+
+输出：默认一行紧凑 JSON `{"ok":true,"kind","to","to_wxid","msg_id","new_msg_id","create_time"}`，有文件时加 `name`、`bytes`；`--format text` 一行中文回执；`--dry-run` 输出 `dry_run`、`api` 和 `request`（暂存 URL 写 `<staged>`，不含 appId）。失败退出码 1，JSON 为 `{"ok":false,"kind","error"[,"candidates"]}`，text 模式错误写 stderr。
+
+发送记录：每次成功追加一行 JSONL 到 `GEWE_SKILL_SENT_LOG`（默认同步游标文件同目录的 `sent.jsonl`，权限 0600），字段为 sent_at、kind、to、to_wxid、msg_id、new_msg_id、create_time 及 name、bytes、text_len、duration 等；不记文字内容。`revoke --last` 读最近一条，已撤回则报错；createTime 为 0 或空时用记录的发送时间。
+
+环境变量：`GEWE_SKILL_GEWE_TOKEN`、`GEWE_SKILL_GEWE_APP_ID`、`GEWE_SKILL_GEWE_BASE_URL`（默认 http://api.geweapi.com）、`GEWE_SKILL_EDGE_URL`、`GEWE_SKILL_EDGE_ADMIN_TOKEN`、`GEWE_SKILL_SENT_LOG`、`GEWE_SKILL_SILK_BIN`（默认 rust-silk）、`GEWE_SKILL_FFMPEG_BIN`、`GEWE_SKILL_FFPROBE_BIN`。
+

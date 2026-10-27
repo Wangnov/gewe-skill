@@ -1,6 +1,6 @@
 ---
 name: gewe-skill
-description: Use GeWe-backed WeChat memory for read-only Agent analysis, identity resolution, message window queries, Moments/SNS analysis, summaries, and chatroom event inspection through the gewe-skill CLI/API.
+description: Use GeWe-backed WeChat memory for read-only Agent analysis, identity resolution, message window queries, Moments/SNS analysis, summaries, and chatroom event inspection through the gewe-skill CLI/API; send WeChat messages (text, files, media, cards, forwards, revoke) with gewe send only when the user explicitly approves the recipient and content.
 ---
 
 # gewe-skill
@@ -10,7 +10,7 @@ Use this skill when the user wants an Agent to inspect, search, summarize, or an
 ## Safety model
 
 - Default to read-only operations.
-- Do not send WeChat messages.
+- Send WeChat messages only through `gewe send`, and only when the user explicitly approved this recipient and this content (see 发送).
 - Do not delete, modify, or rewrite source chat data unless the user gives explicit approval for that specific operation.
 - Treat GeWe, WeChat local databases, and raw callback archives as source evidence.
 - Treat `gewe-skill-memory` as the Agent-readable memory layer.
@@ -70,6 +70,46 @@ gewe messages context --message-key '<message_key>' --before 5 --after 5 --forma
 ```
 
 JSON 的 `agent_guidance.next_actions` 可用于有限翻页、身份刷新和语音检查。优先保持已解析的精确 ID；附件缺失时使用下文的按消息补拉，不能据缺失记录断言上游媒体已丢失。
+
+## 发送
+
+只有用户明确授权了**这一次**的收件人和内容才发送；授权不延续到别的人、别的群或改过的内容。收件人或内容拿不准时先加 `--dry-run`，把解析出的 `to`、`to_wxid` 和请求体给用户确认，不上传也不发送。
+
+第一个参数是收件人：`wxid_*`、`gh_*`、`*@chatroom`、`filehelper` 等 ID 直接用；名字走记忆层解析，群名精确命中选群，其次是精确命中的好友，都没有时只在唯一候选时发送。多个候选或找不到时不发，返回至多 5 个候选（名字加 ID），改用 ID 或更精确的名字。`--group`、`--dm` 限定只在群或好友里找。
+
+```bash
+gewe send text '测试好友' '今晚七点见' --dry-run
+gewe send text '测试好友' '今晚七点见'
+printf '第一行\n第二行' | gewe send text '测试好友' -
+gewe send text '测试群' '三点开会' --at '测试成员' --at 'wxid_test_member'
+gewe send text '测试群' '全员注意' --at-all
+gewe send file '测试好友' ./周报.docx
+gewe send image '测试好友' ./截图.png
+gewe send image '测试好友' 'https://example.com/a.jpg'
+gewe send voice '测试好友' ./语音.m4a
+gewe send video '测试好友' ./片段.mp4
+gewe send emoji '测试好友' --from-message '<message_key>'
+gewe send link '测试好友' --url 'https://example.com' --title '标题' --desc '摘要' --thumb 'https://example.com/t.jpg'
+gewe send card '测试好友' '被推荐的好友'
+gewe send miniapp '测试群' --mini-app-id 'wx…' --user-name 'gh_…@app' --title '标题' --page-path 'pages/index' --display-name '小程序名' --cover 'https://example.com/c.jpg'
+gewe send appmsg '测试好友' ./appmsg.xml
+gewe send forward '测试群' --message-key '<message_key>'
+```
+
+- 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频不给缩略图时服务器截开头一帧。
+- 语音不是 SILK 时自动转码，超过 60 秒报错，`--truncate` 只发前 60 秒。`--at` 在该群成员里解析，正文缺 `@名字` 时自动补在开头，显示群名片或昵称，不用你的备注。
+- `forward` 复用原消息的微信 CDN 副本：图片、文件、视频、链接、小程序、文字、表情；小程序 XML 里没有封面链接时加 `--cover`。
+- 回执默认一行 JSON：`ok`、`kind`、`to`（显示名）、`to_wxid`、`msg_id`、`new_msg_id`（字符串）、`create_time`，文件类另有 `name`、`bytes`；`--format text` 给一行中文。失败退出码非零，JSON 为 `{"ok":false,"error":…}`，解析失败另带 `candidates`。
+- 提示 GeWe 超时、“消息可能已经发出”时，先读该会话确认，不要直接重发。服务器 `sent.jsonl` 每次成功发送记一行（ID、名字、大小、文字长度，不记正文）。
+
+撤回（微信一般只允许撤回两分钟内的消息）：
+
+```bash
+gewe send revoke --last
+gewe send revoke --msg-id '<msg_id>' --new-msg-id '<new_msg_id>' --create-time '<create_time>' --to '测试好友'
+```
+
+`--last` 撤回发送记录里最近一条；它已撤回时报错，不会顺延到更早的消息。更早的消息用回执里的三个字段显式撤回。
 
 ## 朋友圈分析
 
@@ -302,4 +342,4 @@ Do not use raw writes unless the user asked for that specific write.
 
 ## Not yet supported
 
-The architecture reserves room for future WeChat write APIs, but this skill currently must not call any send-message or mutation endpoint.
+Sending is limited to `gewe send`. Do not call other GeWe mutation endpoints (contacts, group management, Moments posting) through raw requests or `gewe-api` unless the user explicitly asks for that specific action.
