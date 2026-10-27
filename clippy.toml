@@ -1,0 +1,2 @@
+# Product names, not code identifiers; ".." keeps clippy's default list.
+doc-valid-idents = ["GeWe", "WeChat", ".."]

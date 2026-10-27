@@ -7,6 +7,7 @@ mod chatroom_events;
 mod data_health;
 mod message_output;
 use crate::data_health::maintenance_data_health_report;
+mod send;
 mod voice_maintenance;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
@@ -131,6 +132,13 @@ enum Command {
     Request {
         #[command(subcommand)]
         command: RequestCommand,
+    },
+    /// Send WeChat messages through GeWe. Only for recipients and content the user explicitly approved.
+    Send {
+        #[command(flatten)]
+        options: send::SendOptions,
+        #[command(subcommand)]
+        command: send::SendCommand,
     },
 }
 
@@ -1198,6 +1206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?;
             }
         },
+        Command::Send { options, command } => send::run(&client, options, command).await?,
         Command::Query { command } => match command {
             QueryCommand::Messages { args } => {
                 let output = args.output.clone();
@@ -3362,28 +3371,8 @@ async fn resolve_conversation_for_query_mode(
     let Some(input) = input else {
         return Ok(QueryResolution::missing(None, Vec::new()));
     };
-    let response = client
-        .resolve_identity(&input, Some(limit.max(200)))
-        .await?;
-    let mut candidates = gewe_skill_core::identity::merge_identity_matches(response.items);
-    let mut private_ids = Vec::new();
-    // Check the actual conversation rather than a recent global conversation list.
-    for candidate in candidates
-        .iter()
-        .filter(|item| item.entity_type == "contact" || dm && item.entity_type == "chatroom_member")
-    {
-        let page = client
-            .messages(&MessageQuery {
-                conversation_id: Some(candidate.entity_id.clone()),
-                dm: Some(true),
-                limit: Some(1),
-                ..MessageQuery::default()
-            })
-            .await?;
-        if !page.items.is_empty() {
-            private_ids.push(candidate.entity_id.clone());
-        }
-    }
+    let (mut candidates, private_ids) =
+        conversation_candidates(client, &input, limit, true, dm).await?;
     let selected = select_conversation_candidate(&input, &candidates, &private_ids, dm);
     let id = selected.as_ref().and_then(|item| {
         if dm || private_ids.contains(&item.entity_id) {
@@ -3402,6 +3391,38 @@ async fn resolve_conversation_for_query_mode(
         selected,
         candidates,
     ))
+}
+
+/// Merged identity candidates for human wording, plus the candidate ids that already have a private chat.
+/// Probing is opt-in per entity type because each probe is one message query.
+pub(crate) async fn conversation_candidates(
+    client: &GeweSkillClient,
+    input: &str,
+    limit: u32,
+    probe_contacts: bool,
+    probe_members: bool,
+) -> Result<(Vec<IdentityMatch>, Vec<String>), Box<dyn std::error::Error>> {
+    let response = client.resolve_identity(input, Some(limit.max(200))).await?;
+    let candidates = gewe_skill_core::identity::merge_identity_matches(response.items);
+    let mut private_ids = Vec::new();
+    // Check the actual conversation rather than a recent global conversation list.
+    for candidate in candidates.iter().filter(|item| {
+        probe_contacts && item.entity_type == "contact"
+            || probe_members && item.entity_type == "chatroom_member"
+    }) {
+        let page = client
+            .messages(&MessageQuery {
+                conversation_id: Some(candidate.entity_id.clone()),
+                dm: Some(true),
+                limit: Some(1),
+                ..MessageQuery::default()
+            })
+            .await?;
+        if !page.items.is_empty() {
+            private_ids.push(candidate.entity_id.clone());
+        }
+    }
+    Ok((candidates, private_ids))
 }
 
 async fn resolve_sender_for_query(
