@@ -50,7 +50,7 @@ function fixture() {
         throw new TypeError("Provided readable stream must have a known length (request/response body or readable half of FixedLengthStream)");
       }
       objects.set(key, { bytes: new Uint8Array(await new Response(body).arrayBuffer()), options });
-    } }
+    }, async list() { return { objects: [], truncated: false }; } }
   };
   const ctx = { waitUntil(promise) { pending.push(Promise.resolve(promise)); } };
   return { db, env, ctx, sent, objects, pending };

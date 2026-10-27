@@ -10,6 +10,7 @@ Cloudflare Workers edge ingest for `gewe-skill`.
 - Queue attachment downloads through Cloudflare Queues.
 - Keep only short TTL data at the edge; durable memory belongs to `gewe-skill-memory`.
 - Expose admin export endpoints for pull-based snapshot, event, and attachment sync into `gewe-skill-memory`.
+- Host a short-lived outbox so `gewe-skill send` can hand GeWe a public URL for files, images, voice, and video.
 
 ## Secrets
 
@@ -30,3 +31,18 @@ security boundary.
 The recommended production path is pull-based. Run `gewe-skill sync-edge` and `gewe-skill sync-edge-attachments` from the trusted memory server using `ADMIN_API_KEY`.
 
 Direct push to `gewe-skill-memory` is supported only as an optional mode by setting both `MEMORY_API_URL` and `MEMORY_WRITE_TOKEN`. Avoid this unless you intentionally expose a hardened write endpoint for memory.
+
+## 临时外发目录（outbox）
+
+GeWe 的发送接口只接受可公网拉取的 URL，`gewe-skill send` 先把媒体暂存到 R2 的 `outbox/` 前缀，拿到签名链接后调用 GeWe，接口返回后立即删除。
+
+```text
+PUT    /admin/outbox?name=<文件名>&ttl=<秒>   管理 token；请求体为文件字节
+GET    /outbox/<uuid>/<name>?e=<过期秒>&s=<签名>   公开；HEAD 同理
+DELETE /admin/outbox?key=outbox/<uuid>/<name>   管理 token
+```
+
+- PUT 保存原 Content-Type，大小上限沿用 `MAX_ATTACHMENT_BYTES`；`ttl` 默认 600 秒，最多 86400 秒；对象键为 `outbox/<uuid>/<安全化文件名>`（仅保留 ASCII 字母数字与 `._-`，保留扩展名），customMetadata 记 `expiresAt`。返回 `{ok, key, url, expires_at, size, sha256}`。
+- 链接的 origin 取自上传请求，签名为 `hex(HMAC-SHA256(ADMIN_API_KEY, key + "\n" + e))`。GET/HEAD 用常量时间比较验签，签名不符或已过期统一返回 403，签名有效但对象已删返回 404；响应带 `Cache-Control: no-store`。
+- DELETE 只接受 `outbox/` 前缀下符合格式的键，其他前缀返回 400。
+- 每 10 分钟的 cron 列出 `outbox/` 并删除 `expiresAt` 已过的对象，每轮最多扫描 `OUTBOX_SWEEP_LIMIT`（默认 500）个，用来兜底发送端没删掉的对象。

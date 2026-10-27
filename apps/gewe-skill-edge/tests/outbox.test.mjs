@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker from "../src/index.ts";
+
+// 内存版 R2：只实现外发目录用到的 put/get/head/delete/list；token 与文件均为测试数据。
+function fixture(extra = {}) {
+  const objects = new Map();
+  const pending = [];
+  const describe = (key, entry) => ({ key, size: entry.bytes.byteLength, uploaded: entry.uploaded, httpMetadata: entry.httpMetadata, customMetadata: entry.customMetadata });
+  const bucket = {
+    async put(key, body, options = {}) {
+      objects.set(key, { bytes: new Uint8Array(await new Response(body).arrayBuffer()), uploaded: new Date(), httpMetadata: options.httpMetadata || {}, customMetadata: options.customMetadata || {} });
+    },
+    async get(key) {
+      const entry = objects.get(key);
+      return entry ? { ...describe(key, entry), body: new Response(entry.bytes).body } : null;
+    },
+    async head(key) {
+      const entry = objects.get(key);
+      return entry ? describe(key, entry) : null;
+    },
+    async delete(keys) {
+      for (const key of [keys].flat()) objects.delete(key);
+    },
+    async list({ prefix = "", limit = 1000, cursor } = {}) {
+      const keys = [...objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const page = keys.slice(start, start + limit);
+      const next = start + page.length;
+      return { objects: page.map((key) => describe(key, objects.get(key))), truncated: next < keys.length, cursor: String(next) };
+    }
+  };
+  const empty = { bind() { return this; }, async first() { return null; }, async all() { return { results: [] }; }, async run() { return { success: true }; } };
+  const env = {
+    ADMIN_API_KEY: "test-admin", CALLBACK_SECRET: "test-callback", MAX_ATTACHMENT_BYTES: "64",
+    RAW_BUCKET: bucket, DB: { prepare() { return { ...empty }; } }, ATTACHMENT_QUEUE: { async send() {} },
+    ...extra
+  };
+  return { env, objects, ctx: { waitUntil(promise) { pending.push(Promise.resolve(promise)); } }, pending };
+}
+
+function request(f, path, { method = "GET", body, token = "test-admin", type } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (type) headers["content-type"] = type;
+  return worker.fetch(new Request(`https://edge.example.test${path}`, { method, body, headers }), f.env, f.ctx);
+}
+
+async function stage(f, name, bytes, query = "") {
+  const response = await request(f, `/admin/outbox?name=${encodeURIComponent(name)}${query}`, { method: "PUT", body: bytes, type: "image/png" });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+test("外发目录：上传后用签名链接公开读取，保留类型并禁止缓存", async () => {
+  const f = fixture();
+  const bytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+  const staged = await stage(f, "../../截图 v1.png", bytes);
+  assert.match(staged.key, /^outbox\/[0-9a-f-]{36}\/v1\.png$/);
+  assert.equal(staged.size, bytes.length);
+  assert.equal(staged.sha256.length, 64);
+  const url = new URL(staged.url);
+  assert.equal(url.origin, "https://edge.example.test");
+  assert.equal(f.objects.get(staged.key).customMetadata.expiresAt, url.searchParams.get("e"));
+
+  const response = await worker.fetch(new Request(staged.url), f.env, f.ctx);
+  assert.equal(response.status, 200);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.equal(response.headers.get("content-length"), String(bytes.length));
+  assert.equal(response.headers.get("cache-control"), "no-store");
+
+  const head = await worker.fetch(new Request(staged.url, { method: "HEAD" }), f.env, f.ctx);
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-length"), String(bytes.length));
+});
+
+test("外发目录：篡改签名、过期时间或路径一律 403，签名有效但对象已删返回 404", async () => {
+  const f = fixture();
+  const staged = await stage(f, "a.png", new Uint8Array([1, 2, 3]));
+  const url = new URL(staged.url);
+  const variants = [
+    staged.url.replace(/s=[0-9a-f]/, (match) => match.endsWith("0") ? "s=1" : "s=0"),
+    staged.url.replace(/e=(\d+)/, (_match, e) => `e=${Number(e) + 60}`),
+    staged.url.replace("/a.png", "/b.png"),
+    `${url.origin}${url.pathname}`,
+    `${url.origin}/outbox/not-a-uuid/a.png${url.search}`
+  ];
+  for (const variant of variants) {
+    assert.equal((await worker.fetch(new Request(variant), f.env, f.ctx)).status, 403, variant);
+  }
+  f.objects.delete(staged.key);
+  assert.equal((await worker.fetch(new Request(staged.url), f.env, f.ctx)).status, 404);
+});
+
+test("外发目录：链接过期后 403，ttl 默认 600 秒且最多一天", async (t) => {
+  const f = fixture();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-27T00:00:00Z") });
+  const staged = await stage(f, "a.png", new Uint8Array([1]));
+  assert.equal(staged.expires_at, "2026-10-27T00:10:00.000Z");
+  const longest = await stage(f, "b.png", new Uint8Array([1]), "&ttl=999999");
+  assert.equal(longest.expires_at, "2026-10-28T00:00:00.000Z");
+  assert.equal((await worker.fetch(new Request(staged.url), f.env, f.ctx)).status, 200);
+  t.mock.timers.setTime(Date.parse("2026-10-27T00:10:00Z"));
+  assert.equal((await worker.fetch(new Request(staged.url), f.env, f.ctx)).status, 403);
+});
+
+test("外发目录：上传与删除都要管理 token，删除只认 outbox/ 前缀", async () => {
+  const f = fixture();
+  assert.equal((await request(f, "/admin/outbox?name=a.png", { method: "PUT", body: new Uint8Array([1]), token: null })).status, 401);
+  assert.equal((await request(f, "/admin/outbox?name=a.png", { method: "PUT", body: new Uint8Array([1]), token: "wrong" })).status, 401);
+  const staged = await stage(f, "a.png", new Uint8Array([1]));
+  assert.equal((await request(f, `/admin/outbox?key=${encodeURIComponent(staged.key)}`, { method: "DELETE", token: null })).status, 401);
+  f.objects.set("raw/keep.json", { bytes: new Uint8Array([1]), uploaded: new Date(), httpMetadata: {}, customMetadata: {} });
+  for (const key of ["raw/keep.json", "outbox/../raw/keep.json", `${staged.key}/x`, "outbox/"]) {
+    assert.equal((await request(f, `/admin/outbox?key=${encodeURIComponent(key)}`, { method: "DELETE" })).status, 400, key);
+  }
+  assert.ok(f.objects.has("raw/keep.json"));
+  const deleted = await request(f, `/admin/outbox?key=${encodeURIComponent(staged.key)}`, { method: "DELETE" });
+  assert.equal(deleted.status, 200);
+  assert.ok(!f.objects.has(staged.key));
+  assert.equal((await worker.fetch(new Request(staged.url), f.env, f.ctx)).status, 404);
+});
+
+test("外发目录：超过 MAX_ATTACHMENT_BYTES 返回 413，空文件返回 400", async () => {
+  const f = fixture();
+  assert.equal((await request(f, "/admin/outbox?name=a.bin", { method: "PUT", body: new Uint8Array(65) })).status, 413);
+  assert.equal((await request(f, "/admin/outbox?name=a.bin", { method: "PUT", body: new Uint8Array(0) })).status, 400);
+  assert.equal(f.objects.size, 0);
+});
+
+test("cron 只清理已过期的外发对象，不碰其他前缀，每轮扫描有上限", async (t) => {
+  const f = fixture({ OUTBOX_SWEEP_LIMIT: "3" });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-27T00:00:00Z") });
+  const expired = await stage(f, "old.png", new Uint8Array([1]), "&ttl=60");
+  const fresh = await stage(f, "new.png", new Uint8Array([1]), "&ttl=3600");
+  f.objects.set("raw/keep.json", { bytes: new Uint8Array([1]), uploaded: new Date(), httpMetadata: {}, customMetadata: { expiresAt: "1" } });
+  t.mock.timers.setTime(Date.parse("2026-10-27T00:05:00Z"));
+  await worker.scheduled({ cron: "*/10 * * * *" }, f.env, f.ctx);
+  await Promise.all(f.pending);
+  assert.ok(!f.objects.has(expired.key));
+  assert.ok(f.objects.has(fresh.key));
+  assert.ok(f.objects.has("raw/keep.json"));
+
+  for (let i = 0; i < 5; i += 1) await stage(f, `bulk-${i}.png`, new Uint8Array([1]), "&ttl=1");
+  t.mock.timers.setTime(Date.parse("2026-10-27T00:10:00Z"));
+  await worker.scheduled({ cron: "*/10 * * * *" }, f.env, f.ctx);
+  await Promise.all(f.pending);
+  const bulkLeft = () => [...f.objects.keys()].filter((key) => key.includes("/bulk-")).length;
+  // 3 个扫描名额里可能有一个落在未过期的对象上，所以这一轮删掉 2 到 3 个。
+  assert.ok(bulkLeft() >= 2 && bulkLeft() <= 3, `剩余 ${bulkLeft()}`);
+  for (let i = 0; i < 3; i += 1) await worker.scheduled({ cron: "*/10 * * * *" }, f.env, f.ctx);
+  await Promise.all(f.pending);
+  assert.equal(bulkLeft(), 0);
+  assert.ok(f.objects.has(fresh.key));
+});

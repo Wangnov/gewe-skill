@@ -3,6 +3,10 @@
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8" };
 const MAX_PREVIEW_CHARS = 500;
 const DOWNLOAD_ASSET_TYPES = ["image", "voice", "video", "emoji", "file"];
+// 发送媒体的临时外发目录：GeWe 只接受可公网拉取的 URL，对象发完即删，过期由 cron 兜底。
+const OUTBOX_PREFIX = "outbox/";
+const OUTBOX_DEFAULT_TTL_SECONDS = 600;
+const OUTBOX_MAX_TTL_SECONDS = 86400;
 
 export default {
   async fetch(request, env, ctx) {
@@ -14,6 +18,10 @@ export default {
 
     if (request.method === "POST" && url.pathname === `/callback/${env.CALLBACK_SECRET}`) {
       return handleCallback(request, env, ctx);
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/outbox/")) {
+      return serveOutbox(request, env, url);
     }
 
     if (url.pathname.startsWith("/admin/")) {
@@ -121,6 +129,12 @@ async function forwardRawEventToMemory(env, body, receivedAt) {
 }
 
 async function handleAdmin(request, env, url) {
+  if (url.pathname === "/admin/outbox") {
+    if (request.method === "PUT") return putOutbox(request, env, url);
+    if (request.method === "DELETE") return deleteOutbox(env, url);
+    return json({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
   if (url.pathname === "/admin/repair-attachment" && request.method === "POST") {
     return repairMessageAttachment(env, url);
   }
@@ -489,6 +503,115 @@ async function handleAdmin(request, env, url) {
   }
 
   return json({ ok: false, error: "not_found" }, 404);
+}
+
+async function putOutbox(request, env, url) {
+  const maxBytes = clampInt(env.MAX_ATTACHMENT_BYTES, 1, 1024 * 1024 * 1024, 200 * 1024 * 1024);
+  if (Number(request.headers.get("content-length") || 0) > maxBytes) {
+    return json({ ok: false, error: "too_large", max_bytes: maxBytes }, 413);
+  }
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (!bytes.byteLength) return json({ ok: false, error: "empty_body" }, 400);
+  if (bytes.byteLength > maxBytes) return json({ ok: false, error: "too_large", max_bytes: maxBytes }, 413);
+
+  const ttl = clampInt(url.searchParams.get("ttl") || OUTBOX_DEFAULT_TTL_SECONDS, 1, OUTBOX_MAX_TTL_SECONDS, OUTBOX_DEFAULT_TTL_SECONDS);
+  const id = crypto.randomUUID();
+  const name = outboxFileName(url.searchParams.get("name"));
+  const key = `${OUTBOX_PREFIX}${id}/${name}`;
+  const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  await env.RAW_BUCKET.put(key, bytes, {
+    httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" },
+    customMetadata: { expiresAt: String(expiresAt) }
+  });
+  const signature = await outboxSignature(env, key, expiresAt);
+  return json({
+    ok: true,
+    key,
+    url: `${url.origin}/${OUTBOX_PREFIX}${id}/${encodeURIComponent(name)}?e=${expiresAt}&s=${signature}`,
+    expires_at: new Date(expiresAt * 1000).toISOString(),
+    size: bytes.byteLength,
+    sha256: [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
+  });
+}
+
+// Public read for GeWe. Bad signatures and expired links share one 403 so callers learn nothing about which keys exist.
+async function serveOutbox(request, env, url) {
+  const forbidden = () => new Response("Forbidden", { status: 403 });
+  const match = url.pathname.match(/^\/outbox\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^/]+)$/);
+  const expiresAt = url.searchParams.get("e") || "";
+  const signature = (url.searchParams.get("s") || "").toLowerCase();
+  if (!match || !env.ADMIN_API_KEY || !/^\d{1,12}$/.test(expiresAt) || !/^[0-9a-f]{64}$/.test(signature)) return forbidden();
+  let name;
+  try { name = decodeURIComponent(match[2]); } catch (_error) { return forbidden(); }
+  if (outboxFileName(name) !== name) return forbidden();
+  const key = `${OUTBOX_PREFIX}${match[1]}/${name}`;
+  if (!(await timingSafeEqual(signature, await outboxSignature(env, key, expiresAt)))) return forbidden();
+  if (Number(expiresAt) <= Math.floor(Date.now() / 1000)) return forbidden();
+
+  const object = request.method === "HEAD" ? await env.RAW_BUCKET.head(key) : await env.RAW_BUCKET.get(key);
+  if (!object || (request.method !== "HEAD" && !object.body)) return new Response("Not found", { status: 404 });
+  const headers = {
+    "content-type": object.httpMetadata?.contentType || "application/octet-stream",
+    "content-length": String(object.size),
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff"
+  };
+  return new Response(request.method === "HEAD" ? null : object.body, { headers });
+}
+
+async function deleteOutbox(env, url) {
+  const key = url.searchParams.get("key") || "";
+  if (!isOutboxKey(key)) return json({ ok: false, error: "invalid_outbox_key" }, 400);
+  await env.RAW_BUCKET.delete(key);
+  return json({ ok: true, key });
+}
+
+// Senders delete staged objects right after GeWe answers; this bounded sweep only catches leftovers.
+async function cleanupExpiredOutbox(env, now) {
+  const limit = clampInt(env.OUTBOX_SWEEP_LIMIT, 1, 1000, 500);
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const expired = [];
+  let scanned = 0;
+  let cursor;
+  do {
+    const page = await env.RAW_BUCKET.list({ prefix: OUTBOX_PREFIX, cursor, limit: limit - scanned, include: ["customMetadata"] });
+    for (const object of page.objects || []) {
+      scanned += 1;
+      const expiresAt = Number(object.customMetadata?.expiresAt);
+      // Objects without metadata get the longest allowed ttl from their upload time.
+      const deadline = expiresAt > 0 ? expiresAt : Math.floor(new Date(object.uploaded).getTime() / 1000) + OUTBOX_MAX_TTL_SECONDS;
+      if (!(deadline > nowSeconds)) expired.push(object.key);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor && scanned < limit);
+  if (expired.length) await env.RAW_BUCKET.delete(expired);
+  return { scanned_count: scanned, deleted_count: expired.length };
+}
+
+// ASCII-only object names keep GeWe's fetcher happy; the extension survives so it can still infer the type.
+function outboxFileName(value) {
+  const base = String(value || "").split(/[\\/]/).pop() || "";
+  const dot = base.lastIndexOf(".");
+  const extension = dot > 0 && /^\.[A-Za-z0-9]{1,10}$/.test(base.slice(dot)) ? base.slice(dot) : "";
+  const stem = (extension ? base.slice(0, dot) : base)
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/_+/g, "_")
+    .slice(0, 100)
+    .replace(/^[._-]+|[._-]+$/g, "");
+  return `${stem || "file"}${extension}`;
+}
+
+function isOutboxKey(key) {
+  const match = String(key).match(/^outbox\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/([^/]+)$/);
+  return Boolean(match) && outboxFileName(match[1]) === match[1];
+}
+
+async function outboxSignature(env, key, expiresAt) {
+  const encoder = new TextEncoder();
+  const secret = await crypto.subtle.importKey("raw", encoder.encode(env.ADMIN_API_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", secret, encoder.encode(`${key}\n${expiresAt}`));
+  return [...new Uint8Array(mac)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function retryDownloadJobs(env, url) {
@@ -1788,6 +1911,7 @@ async function markDownloadJob(env, jobKey, status, error, extra = {}) {
 async function scheduledMaintenance(env, cron) {
   await requeueDueDownloadJobs(env);
   await releasePausedDownloadJobs(env, new Date());
+  await cleanupExpiredOutbox(env, new Date()).catch((error) => console.error("outbox cleanup failed", safeError(error)));
   if (cron === "37 18 * * *") {
     await cleanup(env);
   }
