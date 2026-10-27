@@ -746,13 +746,53 @@ fn link_plan(
     if !is_http_url(&url) {
         return Err("--url 需要 http(s) 链接".into());
     }
-    let thumb = media_arg(thumb, "thumb.png", "--thumb")?;
+    let thumb = link_thumb(media_arg(thumb, "thumb.png", "--thumb")?)?;
     Ok(Plan::new("link", "postLink", to)
         .field("linkUrl", url)
         .field("title", title.clone())
         .field("desc", desc)
         .media("thumbUrl", thumb)
         .detail(title))
+}
+
+/// GeWe's postLink rejects thumbnails over 51,200 bytes (live check 2026-10-27). Small inputs pass
+/// unchanged; anything larger, URLs included, is fetched by ffmpeg and redrawn as a PNG whose long
+/// side shrinks until it fits.
+const LINK_THUMB_MAX_BYTES: usize = 51_200;
+
+fn link_thumb(media: Media) -> SendResult<Media> {
+    if let Media::Upload { bytes, .. } = &media {
+        if bytes.len() <= LINK_THUMB_MAX_BYTES {
+            return Ok(media);
+        }
+    }
+    let scratch = Scratch::new("link")?;
+    let source = match &media {
+        Media::Url(url) => OsString::from(url),
+        Media::Upload { bytes, .. } => scratch.write("source", bytes)?.into_os_string(),
+    };
+    let output = scratch.path("thumb.png");
+    for side in ["240", "160", "100"] {
+        let _ = fs::remove_file(&output);
+        let mut ffmpeg = os_args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]);
+        ffmpeg.push(source.clone());
+        let scale = format!(
+            "scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease"
+        );
+        ffmpeg.extend(os_args(["-frames:v", "1", "-vf"]));
+        ffmpeg.push(OsString::from(scale));
+        ffmpeg.push(output.clone().into_os_string());
+        run_tool(&tool("GEWE_SKILL_FFMPEG_BIN", "ffmpeg"), &ffmpeg)?;
+        let bytes = fs::read(&output)?;
+        if !bytes.is_empty() && bytes.len() <= LINK_THUMB_MAX_BYTES {
+            return Ok(Media::Upload {
+                name: "thumb.png".to_string(),
+                content_type: "image/png".to_string(),
+                bytes,
+            });
+        }
+    }
+    Err("链接缩略图压不到 50 KB 以内，请换一张小图".into())
 }
 
 fn appmsg_plan(to: &Target, input: &str) -> SendResult<Plan> {

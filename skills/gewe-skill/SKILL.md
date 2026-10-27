@@ -96,7 +96,7 @@ gewe send appmsg '测试好友' ./appmsg.xml
 gewe send forward '测试群' --message-key '<message_key>'
 ```
 
-- 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频缩略图须是 PNG（GeWe 不收 JPEG），不给时服务器截开头一帧存为 PNG。
+- 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频缩略图须是 PNG（GeWe 不收 JPEG），不给时服务器截开头一帧存为 PNG。链接缩略图 GeWe 限 50 KB，超过时服务器自动下载压成小 PNG。
 - 只在群里出现过、没有私聊记录的人，按名字默认不发；确认是好友后加 `--dm`，或直接用 wxid。
 - 语音不是 SILK 时自动转码，超过 60 秒报错，`--truncate` 只发前 60 秒。`--at` 在该群成员里解析，正文缺 `@名字` 时自动补在开头，显示群名片或昵称，不用你的备注。
 - `forward` 复用原消息的微信 CDN 副本：图片、文件、视频、链接、小程序、文字、表情；小程序 XML 里没有封面链接时加 `--cover`。
