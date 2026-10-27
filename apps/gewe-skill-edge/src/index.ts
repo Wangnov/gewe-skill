@@ -528,7 +528,9 @@ async function putOutbox(request, env, url) {
   return json({
     ok: true,
     key,
-    url: `${url.origin}/${OUTBOX_PREFIX}${id}/${encodeURIComponent(name)}?e=${expiresAt}&s=${signature}`,
+    // Expiry and signature live in the path so the URL ends with the file name: GeWe's video
+    // thumbnail fetch fails on URLs that end in a query string (checked 2026-10-27).
+    url: `${url.origin}/${OUTBOX_PREFIX}${id}/${expiresAt}/${signature}/${encodeURIComponent(name)}`,
     expires_at: new Date(expiresAt * 1000).toISOString(),
     size: bytes.byteLength,
     sha256: [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
@@ -538,12 +540,12 @@ async function putOutbox(request, env, url) {
 // Public read for GeWe. Bad signatures and expired links share one 403 so callers learn nothing about which keys exist.
 async function serveOutbox(request, env, url) {
   const forbidden = () => new Response("Forbidden", { status: 403 });
-  const match = url.pathname.match(/^\/outbox\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^/]+)$/);
-  const expiresAt = url.searchParams.get("e") || "";
-  const signature = (url.searchParams.get("s") || "").toLowerCase();
-  if (!match || !env.ADMIN_API_KEY || !/^\d{1,12}$/.test(expiresAt) || !/^[0-9a-f]{64}$/.test(signature)) return forbidden();
+  const match = url.pathname.match(/^\/outbox\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(\d{1,12})\/([0-9a-f]{64})\/([^/]+)$/);
+  if (!match || !env.ADMIN_API_KEY) return forbidden();
+  const expiresAt = match[2];
+  const signature = match[3];
   let name;
-  try { name = decodeURIComponent(match[2]); } catch (_error) { return forbidden(); }
+  try { name = decodeURIComponent(match[4]); } catch (_error) { return forbidden(); }
   if (outboxFileName(name) !== name) return forbidden();
   const key = `${OUTBOX_PREFIX}${match[1]}/${name}`;
   if (!(await timingSafeEqual(signature, await outboxSignature(env, key, expiresAt)))) return forbidden();

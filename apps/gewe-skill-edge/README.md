@@ -38,7 +38,7 @@ GeWe 的发送接口只接受可公网拉取的 URL，`gewe-skill send` 先把�
 
 ```text
 PUT    /admin/outbox?name=<文件名>&ttl=<秒>   管理 token；请求体为文件字节
-GET    /outbox/<uuid>/<name>?e=<过期秒>&s=<签名>   公开；HEAD 同理
+GET    /outbox/<uuid>/<过期秒>/<签名>/<name>   公开；HEAD 同理（签名放路径里，链接以文件名结尾，GeWe 发视频取缩略图不认结尾带查询参数的链接）
 DELETE /admin/outbox?key=outbox/<uuid>/<name>   管理 token
 ```
 

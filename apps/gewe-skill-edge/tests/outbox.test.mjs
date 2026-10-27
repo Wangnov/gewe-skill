@@ -61,7 +61,9 @@ test("外发目录：上传后用签名链接公开读取，保留类型并禁�
   assert.equal(staged.sha256.length, 64);
   const url = new URL(staged.url);
   assert.equal(url.origin, "https://edge.example.test");
-  assert.equal(f.objects.get(staged.key).customMetadata.expiresAt, url.searchParams.get("e"));
+  assert.equal(url.search, "");
+  assert.ok(url.pathname.endsWith("/v1.png"));
+  assert.equal(f.objects.get(staged.key).customMetadata.expiresAt, url.pathname.split("/")[3]);
 
   const response = await worker.fetch(new Request(staged.url), f.env, f.ctx);
   assert.equal(response.status, 200);
@@ -80,11 +82,11 @@ test("外发目录：篡改签名、过期时间或路径一律 403，签名有�
   const staged = await stage(f, "a.png", new Uint8Array([1, 2, 3]));
   const url = new URL(staged.url);
   const variants = [
-    staged.url.replace(/s=[0-9a-f]/, (match) => match.endsWith("0") ? "s=1" : "s=0"),
-    staged.url.replace(/e=(\d+)/, (_match, e) => `e=${Number(e) + 60}`),
+    staged.url.replace(/\/([0-9a-f])([0-9a-f]{63})\//, (_match, first, rest) => `/${first === "0" ? "1" : "0"}${rest}/`),
+    staged.url.replace(/\/(\d{1,12})\//, (_match, e) => `/${Number(e) + 60}/`),
     staged.url.replace("/a.png", "/b.png"),
-    `${url.origin}${url.pathname}`,
-    `${url.origin}/outbox/not-a-uuid/a.png${url.search}`
+    `${url.origin}/outbox/${staged.key.split("/")[1]}/a.png`,
+    staged.url.replace(/\/outbox\/[0-9a-f-]{36}\//, "/outbox/not-a-uuid/")
   ];
   for (const variant of variants) {
     assert.equal((await worker.fetch(new Request(variant), f.env, f.ctx)).status, 403, variant);
