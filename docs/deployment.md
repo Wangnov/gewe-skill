@@ -32,6 +32,8 @@ MIME 回填单独使用 --mime-dry-run / --mime-apply；apply 前先 dry-run，�
 
 3. CLI：`scripts/deploy-oci-2026-10-15.sh --build-only` 交叉编译后，经放行再 `--deploy`。远端 env 已有 GeWe token、app id、edge URL 与管理 token，发送直接复用；发送记录默认写在同步游标同目录的 `sent.jsonl`，可用 `GEWE_SKILL_SENT_LOG` 改。
 
+3. Cloudflare 区域如开着浏览器完整性检查（Browser Integrity Check），GeWe 发视频时取缩略图用的客户端会在到达 Worker 之前被拦（`wrangler tail` 看不到请求，GeWe 只报“发送视频异常”）。为 edge 域名加一条配置规则，只对 `/outbox/` 关闭该检查，例如表达式 `(http.host eq "<edge 域名>" and starts_with(http.request.uri.path, "/outbox/"))`，动作 `set_config`，`bic: false`。外发链接有签名和过期时间，影响面限于这个路径。2026-10-27 实测：图片、视频文件本身由 Go 客户端拉取不受影响，视频缩略图须走这条规则；缩略图还须是 PNG。
+
 edge 未上线时，需要暂存本机媒体的发送会报“edge 还没有 /admin/outbox”；文字、表情、名片、转发、撤回以及只给 URL 的图片、链接、小程序不依赖 edge。本机 `~/.local/bin/gewe` 需重新安装 `scripts/gewe.sh` 才能把本机文件经 stdin 上传。
 
 ## Edge

@@ -46,3 +46,5 @@ DELETE /admin/outbox?key=outbox/<uuid>/<name>   管理 token
 - 链接的 origin 取自上传请求，签名为 `hex(HMAC-SHA256(ADMIN_API_KEY, key + "\n" + e))`。GET/HEAD 用常量时间比较验签，签名不符或已过期统一返回 403，签名有效但对象已删返回 404；响应带 `Cache-Control: no-store`。
 - DELETE 只接受 `outbox/` 前缀下符合格式的键，其他前缀返回 400。
 - 每 10 分钟的 cron 列出 `outbox/` 并删除 `expiresAt` 已过的对象，每轮最多扫描 `OUTBOX_SWEEP_LIMIT`（默认 500）个，用来兜底发送端没删掉的对象。
+
+如果区域开着浏览器完整性检查，需为 `/outbox/` 加配置规则关闭它，否则 GeWe 取视频缩略图会被拦，见 `docs/deployment.md`。
