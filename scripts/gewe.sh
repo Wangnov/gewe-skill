@@ -68,6 +68,58 @@ if [[ "${args[command_index]:-}" == attachments && "${args[command_index+1]:-}" 
   done
 fi
 
+# send file|image|voice|video|appmsg：输入是本机文件时改成 '-'，文件经 SSH stdin 传到远端。
+# 每条命令只有这一个本机文件；--thumb/--cover 只接受 http(s) URL，video 可省略 --thumb 让远端截图。
+send_input=""
+is_url() { [[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; }
+if [[ "${args[command_index]:-}" == send ]]; then
+  send_kind="${args[command_index+1]:-}"
+  positional=0
+  input_index=-1
+  name_given=false
+  options_done=false
+  for ((i=command_index+2; i<${#args[@]}; i++)); do
+    arg="${args[i]}"
+    if ! $options_done; then
+      case "$arg" in
+        --) options_done=true; continue ;;
+        --thumb|--cover)
+          is_url "${args[i+1]:-}" || fail "$arg 只接受 http(s) URL；本机图片不能和主文件一起经 stdin 上传。"
+          i=$((i+1)); continue ;;
+        --thumb=*|--cover=*)
+          is_url "${arg#*=}" || fail "${arg%%=*} 只接受 http(s) URL；本机图片不能和主文件一起经 stdin 上传。"
+          continue ;;
+        --name|--name=*) name_given=true ;;
+      esac
+      case "$arg" in
+        --name|--duration-ms|--format|--at|--url|--title|--desc|--md5|--size|--from-message|--message-key|\
+        --mini-app-id|--user-name|--page-path|--display-name|--nickname|--msg-id|--new-msg-id|--create-time|--to|\
+        --base-url|--read-token|--write-token)
+          i=$((i+1)); continue ;;
+        -?*) continue ;;
+      esac
+    fi
+    positional=$((positional + 1))
+    if ((positional == 2)); then input_index=$i; fi
+  done
+  case "$send_kind" in
+    file|image|voice|video|appmsg)
+      if ((input_index >= 0)); then
+        value="${args[input_index]}"
+        if [[ "$value" != - ]] && ! is_url "$value" && [[ -f "$value" ]]; then
+          [[ -r "$value" ]] || fail "无法读取本机文件：$value"
+          send_input="$value"
+          args[input_index]='-'
+          if [[ "$send_kind" == file ]] && ! $name_given; then
+            # Insert right after the subcommand so a later '--' cannot turn it into a positional.
+            args=("${args[@]:0:command_index+2}" --name "${value##*/}" "${args[@]:command_index+2}")
+          fi
+        fi
+      fi
+      ;;
+  esac
+fi
+
 quote "$remote_env"; remote_script="set -a; . $REPLY; set +a; "
 if [[ -n "${TZ:-}" ]]; then quote "$TZ"; remote_script+="export TZ=$REPLY; "; fi
 if $file_command; then
@@ -99,6 +151,8 @@ if $file_command && [[ -n "$local_output" && "$local_output" != - ]]; then
   mkdir -p "$parent"
   output_tmp="$(mktemp "$parent/.gewe-output.XXXXXXXX")"
   ssh "${ssh_args[@]}" "$target" "$remote_command" >"$output_tmp" 2>"$scratch/stderr" || status=$?
+elif [[ -n "$send_input" ]]; then
+  ssh "${ssh_args[@]}" "$target" "$remote_command" <"$send_input" 2>"$scratch/stderr" || status=$?
 else
   ssh "${ssh_args[@]}" "$target" "$remote_command" 2>"$scratch/stderr" || status=$?
 fi

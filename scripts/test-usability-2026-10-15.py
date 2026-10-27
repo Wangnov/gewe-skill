@@ -91,6 +91,56 @@ class WrapperArguments(unittest.TestCase):
         self.assertIn("远端 CLI 尚不支持", result.stderr.decode())
         self.assertEqual(destination.read_bytes(), b"original")
 
+    def stdin_cli_env(self):
+        cli = self.directory / "stdin-cli"
+        executable(cli, "#!/usr/bin/env python3\nimport hashlib,json,sys\ndata=sys.stdin.buffer.read()\n"
+                        "print(json.dumps({'argv': sys.argv[1:], 'stdin': hashlib.sha256(data).hexdigest()}, ensure_ascii=False))\n")
+        return dict(self.env, GEWE_REMOTE_CLI=str(cli))
+
+    def send_wrapper(self, args, data=b""):
+        return subprocess.run([str(WRAPPER), *args], env=self.stdin_cli_env(), capture_output=True, input=data)
+
+    def test_send_local_file_goes_through_stdin_with_its_name(self):
+        local = self.directory / "周报 v1.docx"
+        local.write_bytes(b"PK\x03\x04local-file")
+        result = self.send_wrapper(["send", "file", "测试好友", str(local), "--dry-run"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["argv"], ["--json", "send", "file", "--name", "周报 v1.docx", "测试好友", "-", "--dry-run"])
+        self.assertEqual(data["stdin"], hashlib.sha256(local.read_bytes()).hexdigest())
+        data = json.loads(self.send_wrapper(["send", "file", "测试好友", "--name", "别名.docx", str(local)]).stdout)
+        self.assertEqual(data["argv"], ["--json", "send", "file", "测试好友", "--name", "别名.docx", "-"])
+        clip = self.directory / "clip.mp4"
+        clip.write_bytes(b"0000ftypmp42video")
+        data = json.loads(self.send_wrapper(["send", "video", "测试好友", str(clip), "--thumb", "https://example.test/t.jpg"]).stdout)
+        self.assertEqual(data["argv"], ["--json", "send", "video", "测试好友", "-", "--thumb", "https://example.test/t.jpg"])
+        self.assertEqual(data["stdin"], hashlib.sha256(clip.read_bytes()).hexdigest())
+
+    def test_send_urls_dashes_and_remote_paths_are_left_alone(self):
+        empty = hashlib.sha256(b"").hexdigest()
+        for args in (["send", "image", "测试好友", "https://example.test/a.png"],
+                     ["send", "file", "测试好友", "/remote/only/a.txt", "--name", "a.txt"],
+                     ["send", "--format", "text", "voice", "测试好友", "/remote/only/a.m4a"]):
+            data = json.loads(self.send_wrapper(args).stdout)
+            self.assertEqual(data["argv"][-len(args):], args)
+            self.assertEqual(data["stdin"], empty)
+        data = json.loads(self.send_wrapper(["send", "text", "测试好友", "-"], "管道里的文字".encode()).stdout)
+        self.assertEqual(data["argv"][-4:], ["send", "text", "测试好友", "-"])
+        self.assertEqual(data["stdin"], hashlib.sha256("管道里的文字".encode()).hexdigest())
+
+    def test_send_local_thumb_or_cover_fails_before_ssh(self):
+        clip = self.directory / "clip.mp4"
+        clip.write_bytes(b"0000ftypmp42video")
+        thumb = self.directory / "thumb.jpg"
+        thumb.write_bytes(b"\xff\xd8\xff")
+        for args in (["send", "video", "测试好友", str(clip), "--thumb", str(thumb)],
+                     ["send", "link", "测试好友", "--url", "https://example.test", "--title", "t", f"--thumb={thumb}"],
+                     ["send", "forward", "测试好友", "--message-key", "k", "--cover", str(thumb)]):
+            result = self.send_wrapper(args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("只接受 http(s) URL", result.stderr.decode())
+            self.assertEqual(result.stdout, b"")
+
 
 class LocalMemory(unittest.TestCase):
     @classmethod
@@ -405,6 +455,123 @@ class LocalMemory(unittest.TestCase):
             self.assertEqual(timeout["status"], "timeout")
             self.assertFalse(timeout["ok"])
             self.assertEqual(cursor.read_text(), "123\n")
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    def send(self, *args, env=None, check=True, data=None):
+        result = subprocess.run([str(CLI), "send", *args], env=dict(self.env, **(env or {})), capture_output=True, timeout=15, input=data)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr.decode() + result.stdout.decode())
+        return result
+
+    def test_send_dry_run_resolves_unique_recipients_mentions_and_forwards(self):
+        data = json.loads(self.send("text", "测试好友", "你好", "--dry-run").stdout)
+        self.assertEqual(data["to_wxid"], "wxid_test_friend")
+        self.assertEqual(data["request"], {"content": "你好", "toWxid": "wxid_test_friend"})
+        self.assertEqual(json.loads(self.send("text", "测试群", "hi", "--dry-run").stdout)["to_wxid"], "test_group_a@chatroom")
+        self.assertEqual(json.loads(self.send("text", "测试群", "hi", "--dm", "--dry-run").stdout)["to_wxid"], "wxid_test_other")
+        self.assertEqual(json.loads(self.send("text", "无私聊好友", "hi", "--dry-run").stdout)["to_wxid"], "wxid_test_nodm")
+        # The mention shows the member's group card, never the contact remark used to find them.
+        group = json.loads(self.send("text", "测试群", "开会", "--at", "无私聊好友", "--dry-run").stdout)
+        self.assertEqual(group["request"]["ats"], "wxid_test_nodm")
+        self.assertEqual(group["request"]["content"], "@群名片 开会")
+        self.assertEqual(self.send("text", "测试好友", "hi", "--at", "测试好友", "--dry-run", check=False).returncode, 1)
+
+        failed = self.send("text", "测试", "hi", "--dry-run", check=False)
+        self.assertEqual(failed.returncode, 1)
+        error = json.loads(failed.stdout)
+        self.assertFalse(error["ok"])
+        self.assertIn("个候选", error["error"])
+        self.assertGreaterEqual(len(error["candidates"]), 2)
+        self.assertIn("未发送", self.send("text", "测试", "hi", "--dry-run", "--format", "text", check=False).stderr.decode())
+
+        forward = json.loads(self.send("forward", "测试好友", "--message-key", self.image_key, "--dry-run").stdout)
+        self.assertEqual((forward["api"], forward["source_kind"]), ("forwardImage", "image"))
+        self.assertEqual(forward["request"]["xml"], '<msg><img aeskey="fake" /></msg>')
+        piped = json.loads(self.send("file", "测试好友", "-", "--name", "a.txt", "--dry-run", data=b"hello").stdout)
+        self.assertEqual((piped["bytes"], piped["request"]["fileUrl"]), (5, "<staged>"))
+        text = self.send("text", "filehelper", "-", "--dry-run", "--format", "text", data="多行\n正文\n".encode()).stdout.decode()
+        self.assertTrue(text.startswith("预演 文字 5 字 → 文件传输助手（filehelper）postText "), text)
+
+    def test_send_stages_media_calls_gewe_cleans_up_and_logs_without_text(self):
+        calls = []
+        class Fake(BaseHTTPRequestHandler):
+            def read_body(self):
+                return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            def do_PUT(self):
+                raw = self.read_body()
+                name = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)["name"][0]
+                key = f"outbox/00000000-0000-4000-8000-{len(calls):012d}/{name}"
+                calls.append(("PUT", self.path, self.headers.get("Authorization"), self.headers.get("Content-Type"), raw, key))
+                self.send_json({"ok": True, "key": key, "url": f"https://edge.example.test/{key}?e=1&s=0", "size": len(raw)})
+            def do_DELETE(self):
+                calls.append(("DELETE", urllib.parse.unquote(self.path), self.headers.get("Authorization")))
+                self.send_json({"ok": True})
+            def do_POST(self):
+                body = json.loads(self.read_body())
+                calls.append(("POST", self.path, self.headers.get("X-GEWE-TOKEN"), body))
+                if body.get("toWxid") == "wxid_test_reject":
+                    self.send_json({"ret": 500, "msg": "测试拒绝"})
+                elif self.path.endswith("/revokeMsg"):
+                    self.send_json({"ret": 200, "msg": "操作成功"})
+                else:
+                    self.send_json({"ret": 200, "msg": "操作成功", "data": {"toWxid": body["toWxid"], "createTime": 1703841225,
+                                    "msgId": 769523509, "newMsgId": 4399037329770756000 + len(calls), "type": 6}})
+            def send_json(self, value):
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(json.dumps(value).encode())
+            def log_message(self, *_):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        log = self.directory / "send-test" / "sent.jsonl"
+        # Synthetic credentials for the loopback fake only.
+        env = {"GEWE_SKILL_GEWE_BASE_URL": url, "GEWE_SKILL_GEWE_TOKEN": "test-gewe", "GEWE_SKILL_GEWE_APP_ID": "test-app",
+               "GEWE_SKILL_EDGE_URL": url, "GEWE_SKILL_EDGE_ADMIN_TOKEN": "test-admin", "GEWE_SKILL_SENT_LOG": str(log)}
+        local = self.directory / "周报.docx"
+        local.write_bytes(b"PK\x03\x04report")
+        try:
+            receipt = json.loads(self.send("file", "测试好友", str(local), env=env).stdout)
+            self.assertEqual((receipt["ok"], receipt["kind"], receipt["to_wxid"], receipt["name"], receipt["bytes"]),
+                             (True, "file", "wxid_test_friend", "周报.docx", len(local.read_bytes())))
+            self.assertEqual(receipt["new_msg_id"], str(4399037329770756000 + 2))
+            put, post, delete = calls
+            self.assertEqual((put[2], put[3], put[4]), ("Bearer test-admin", "application/zip", local.read_bytes()))
+            self.assertEqual(post[1:], ("/gewe/v2/api/message/postFile", "test-gewe", {"appId": "test-app", "fileName": "周报.docx",
+                             "fileUrl": f"https://edge.example.test/{put[5]}?e=1&s=0", "toWxid": "wxid_test_friend"}))
+            self.assertEqual(delete[:3], ("DELETE", f"/admin/outbox?key={put[5]}", "Bearer test-admin"))
+
+            calls.clear()
+            line = self.send("text", "测试好友", "不应进入发送记录", "--format", "text", env=env).stdout.decode()
+            self.assertTrue(line.startswith("已发送 文字 8 字 → 测试好友（wxid_test_friend）newMsgId="), line)
+            self.assertEqual([call[0] for call in calls], ["POST"])
+            text_id = str(4399037329770756000 + 1)
+            self.assertNotIn("不应进入发送记录", log.read_text())
+
+            calls.clear()
+            rejected = self.send("image", "wxid_test_reject", "-", env=env, check=False, data=PNG)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("测试拒绝", json.loads(rejected.stdout)["error"])
+            self.assertEqual([call[0] for call in calls], ["PUT", "POST", "DELETE"])
+            self.assertEqual(len(log.read_text().splitlines()), 2)
+
+            calls.clear()
+            revoked = json.loads(self.send("revoke", "--last", env=env).stdout)
+            self.assertEqual((revoked["kind"], revoked["new_msg_id"]), ("revoke", text_id))
+            self.assertEqual(calls[0][3], {"appId": "test-app", "toWxid": "wxid_test_friend", "msgId": "769523509",
+                                           "newMsgId": text_id, "createTime": "1703841225"})
+            again = self.send("revoke", "--last", "--format", "text", env=env, check=False)
+            self.assertEqual(again.returncode, 1)
+            self.assertIn("已撤回", again.stderr.decode())
+
+            calls.clear()
+            config = self.directory / "send-remote.env"
+            config.write_text(self.config.read_text() + "".join(f"{key}='{value}'\n" for key, value in env.items()))
+            via_wrapper = json.loads(self.wrapper("send", "file", "测试好友", str(local), env={"GEWE_REMOTE_ENV": str(config)}).stdout)
+            self.assertEqual(via_wrapper["name"], "周报.docx")
+            self.assertEqual(calls[0][4], local.read_bytes())
+            self.assertEqual(calls[1][3]["fileName"], "周报.docx")
         finally:
             server.shutdown(); server.server_close(); thread.join()
 
