@@ -110,6 +110,9 @@ class WrapperArguments(unittest.TestCase):
         self.assertEqual(data["stdin"], hashlib.sha256(local.read_bytes()).hexdigest())
         data = json.loads(self.send_wrapper(["send", "file", "测试好友", "--name", "别名.docx", str(local)]).stdout)
         self.assertEqual(data["argv"], ["--json", "send", "file", "测试好友", "--name", "别名.docx", "-"])
+        data = json.loads(self.send_wrapper(["send", "--format", "text", "--dry-run", "file", "测试好友", "--", str(local)]).stdout)
+        self.assertEqual(data["argv"], ["send", "--format", "text", "--dry-run", "file", "--name", "周报 v1.docx", "测试好友", "--", "-"])
+        self.assertEqual(data["stdin"], hashlib.sha256(local.read_bytes()).hexdigest())
         clip = self.directory / "clip.mp4"
         clip.write_bytes(b"0000ftypmp42video")
         data = json.loads(self.send_wrapper(["send", "video", "测试好友", str(clip), "--thumb", "https://example.test/t.jpg"]).stdout)

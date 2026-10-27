@@ -73,12 +73,14 @@ fi
 send_input=""
 is_url() { [[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; }
 if [[ "${args[command_index]:-}" == send ]]; then
-  send_kind="${args[command_index+1]:-}"
+  # Send options may come before the kind (send --dry-run file ...), so the kind is the first positional.
+  send_kind=""
+  kind_index=-1
   positional=0
   input_index=-1
   name_given=false
   options_done=false
-  for ((i=command_index+2; i<${#args[@]}; i++)); do
+  for ((i=command_index+1; i<${#args[@]}; i++)); do
     arg="${args[i]}"
     if ! $options_done; then
       case "$arg" in
@@ -99,6 +101,7 @@ if [[ "${args[command_index]:-}" == send ]]; then
         -?*) continue ;;
       esac
     fi
+    if [[ -z "$send_kind" ]]; then send_kind="$arg"; kind_index=$i; continue; fi
     positional=$((positional + 1))
     if ((positional == 2)); then input_index=$i; fi
   done
@@ -111,8 +114,8 @@ if [[ "${args[command_index]:-}" == send ]]; then
           send_input="$value"
           args[input_index]='-'
           if [[ "$send_kind" == file ]] && ! $name_given; then
-            # Insert right after the subcommand so a later '--' cannot turn it into a positional.
-            args=("${args[@]:0:command_index+2}" --name "${value##*/}" "${args[@]:command_index+2}")
+            # Insert right after the kind so a later '--' cannot turn it into a positional.
+            args=("${args[@]:0:kind_index+1}" --name "${value##*/}" "${args[@]:kind_index+1}")
           fi
         fi
       fi
