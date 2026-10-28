@@ -156,3 +156,28 @@ test("cron 只清理已过期的外发对象，不碰其他前缀，每轮扫描
   assert.equal(bulkLeft(), 0);
   assert.ok(f.objects.has(fresh.key));
 });
+
+test("精确消息 ID：按 message_key 从原始回调取 NewMsgId，不经 JSON.parse 取整", async () => {
+  const seen = [];
+  const row = { dedupe_key: "v1:test-app:7317561334662515000", new_msg_id: "7317561334662515389", msg_id: "1032484822", create_time: 1789756303 };
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...values) { seen.push({ sql, values }); return this; },
+        async first() { return seen.at(-1).values[0] === row.dedupe_key ? row : null; }
+      };
+    }
+  };
+  const f = fixture({ DB: db });
+  const found = await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`);
+  assert.equal(found.status, 200);
+  assert.deepEqual(await found.json(), { ok: true, message_key: row.dedupe_key, new_msg_id: "7317561334662515389", msg_id: "1032484822", create_time: 1789756303 });
+  assert.match(seen[0].sql, /json_extract\(event_json, '\$\.Data\.NewMsgId'\)/);
+  assert.match(seen[0].sql, /AS TEXT/);
+  assert.equal((await request(f, "/admin/message-ids?message_key=v1:test-app:1")).status, 404);
+  assert.equal((await request(f, "/admin/message-ids")).status, 400);
+  assert.equal((await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`, { token: null })).status, 401);
+  // 非整数（例如被存成浮点的值）不当作 ID 返回。
+  row.new_msg_id = "7.3e+18";
+  assert.equal((await (await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`)).json()).new_msg_id, null);
+});

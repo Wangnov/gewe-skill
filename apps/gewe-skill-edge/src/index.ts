@@ -489,6 +489,10 @@ async function handleAdmin(request, env, url) {
     return json({ ok: true, events, next_after_event_id: nextAfterEventId });
   }
 
+  if (url.pathname === "/admin/message-ids") {
+    return messageIds(env, url);
+  }
+
   if (url.pathname === "/admin/raw") {
     const id = Number(url.searchParams.get("id"));
     if (!Number.isInteger(id) || id <= 0) return json({ ok: false, error: "missing_id" }, 400);
@@ -503,6 +507,31 @@ async function handleAdmin(request, env, url) {
   }
 
   return json({ ok: false, error: "not_found" }, 404);
+}
+
+// JSON.parse rounds NewMsgId (a 64-bit integer) to the nearest double, so message keys and the
+// synced message JSON carry approximate ids. The stored callback text still has the exact digits;
+// SQLite reads them as 64-bit integers. Quote and chat-record sends need the exact svrid.
+async function messageIds(env, url) {
+  const key = (url.searchParams.get("message_key") || "").trim();
+  if (!key) return json({ ok: false, error: "missing_message_key" }, 400);
+  const row = await env.DB.prepare(`
+    SELECT dedupe_key,
+           CAST(COALESCE(json_extract(event_json, '$.Data.NewMsgId'), json_extract(event_json, '$.newMsgId')) AS TEXT) AS new_msg_id,
+           CAST(COALESCE(json_extract(event_json, '$.Data.MsgId'), json_extract(event_json, '$.msgId')) AS TEXT) AS msg_id,
+           COALESCE(json_extract(event_json, '$.Data.CreateTime'), json_extract(event_json, '$.createTime')) AS create_time
+    FROM raw_events
+    WHERE dedupe_key = ?
+  `).bind(key).first();
+  if (!row) return json({ ok: false, error: "not_found" }, 404);
+  const digits = (value) => (typeof value === "string" && /^\d{1,20}$/.test(value) ? value : null);
+  return json({
+    ok: true,
+    message_key: row.dedupe_key,
+    new_msg_id: digits(row.new_msg_id),
+    msg_id: digits(row.msg_id),
+    create_time: row.create_time == null || !Number.isFinite(Number(row.create_time)) ? null : Number(row.create_time)
+  });
 }
 
 async function putOutbox(request, env, url) {
