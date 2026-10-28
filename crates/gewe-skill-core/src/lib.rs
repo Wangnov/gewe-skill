@@ -96,12 +96,13 @@ pub fn normalize_callback_with(
     Ok(normalized)
 }
 
-/// The appmsg's own type and the kind it implies, for a stored message's XML.
+/// The appmsg's own type and the kind it implies, for a stored message's XML. The scanner skips
+/// a group speaker prefix by itself; cutting at the first `:\n` would also cut private-chat
+/// quotes whose escaped content starts with one.
 #[must_use]
 pub fn classify_appmsg_content(content: &str) -> (Option<i64>, NormalizedKind) {
-    let stripped = strip_group_speaker_prefix(content);
-    let appmsg_type = appmsg::appmsg_own_type(&stripped);
-    (appmsg_type, classify_appmsg(appmsg_type, Some(&stripped)))
+    let appmsg_type = appmsg::appmsg_own_type(content);
+    (appmsg_type, classify_appmsg(appmsg_type, Some(content)))
 }
 
 pub fn diff_chatroom_snapshots(
@@ -868,6 +869,11 @@ mod tests {
         assert_eq!(
             classify_appmsg_content("wxid_sender:\n<msg><appmsg><weappinfo><type>2</type></weappinfo><type>33</type></appmsg></msg>"),
             (Some(33), NormalizedKind::MiniProgram)
+        );
+        // A private-chat quote has no speaker prefix, but its escaped content may hold one.
+        assert_eq!(
+            classify_appmsg_content("<msg><appmsg><title>好</title><refermsg><type>49</type><content>wxid_a:\n&lt;msg/&gt;</content></refermsg><type>57</type></appmsg></msg>"),
+            (Some(57), NormalizedKind::Quote)
         );
     }
 
