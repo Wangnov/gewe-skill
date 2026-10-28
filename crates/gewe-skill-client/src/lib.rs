@@ -79,6 +79,47 @@ impl GeweSkillClient {
         .await
     }
 
+    /// One page of the appmsg kind repair (`msg_type` 49 rows after `after_id`).
+    pub async fn reclassify_appmsg(
+        &self,
+        dry_run: bool,
+        after_id: i64,
+        limit: u32,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post_write_json(
+            "write/maintenance/reclassify-appmsg",
+            &serde_json::json!({ "dry_run": dry_run, "after_id": after_id, "limit": limit }),
+        )
+        .await
+    }
+
+    /// Messages received since `since` whose `new_msg_id` is not known to be exact.
+    pub async fn exact_msg_id_candidates(
+        &self,
+        since: &str,
+        after_id: i64,
+        limit: u32,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post_write_json(
+            "write/maintenance/exact-msg-ids/candidates",
+            &serde_json::json!({ "since": since, "after_id": after_id, "limit": limit }),
+        )
+        .await
+    }
+
+    /// Store exact ids (`[{message_key, new_msg_id, msg_id}]`) read from the edge.
+    pub async fn apply_exact_msg_ids(
+        &self,
+        dry_run: bool,
+        items: &[serde_json::Value],
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post_write_json(
+            "write/maintenance/exact-msg-ids",
+            &serde_json::json!({ "dry_run": dry_run, "items": items }),
+        )
+        .await
+    }
+
     pub async fn maintenance_identity_event_backfill(
         &self,
         request: &IdentityEventBackfillRequest,

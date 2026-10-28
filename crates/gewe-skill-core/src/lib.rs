@@ -1,6 +1,8 @@
 //! Core normalization and event parsing for GeWe callbacks.
 
+pub mod appmsg;
 pub mod identity;
+pub mod ids;
 pub mod mime;
 
 use gewe_skill_types::{
@@ -63,18 +65,43 @@ impl NormalizedCallback {
     }
 }
 
+/// Normalize a callback whose integers may have been rounded on the way (see [`ids`]).
 pub fn normalize_callback(
     body: &Value,
     received_at: impl Into<String>,
 ) -> Result<NormalizedCallback, CoreError> {
+    normalize_callback_with(body, received_at, false)
+}
+
+/// Normalize a callback. `lossless_ids` says the sender kept every digit of its integers, so
+/// `new_msg_id` is marked exact; message keys use the legacy rounded form either way.
+pub fn normalize_callback_with(
+    body: &Value,
+    received_at: impl Into<String>,
+    lossless_ids: bool,
+) -> Result<NormalizedCallback, CoreError> {
     let received_at = received_at.into();
-    if body.get("Appid").is_some() || body.get("TypeName").is_some() {
+    let mut normalized = if body.get("Appid").is_some() || body.get("TypeName").is_some() {
         normalize_v1(body, received_at)
     } else if body.get("appid").is_some() || body.get("newMsgId").is_some() {
         normalize_v2(body, received_at)
     } else {
         Err(CoreError::UnsupportedPayload)
-    }
+    }?;
+    let message = &mut normalized.message;
+    message.new_msg_id_exact = message
+        .new_msg_id
+        .as_deref()
+        .is_some_and(|id| lossless_ids || ids::id_is_certainly_exact(id));
+    Ok(normalized)
+}
+
+/// The appmsg's own type and the kind it implies, for a stored message's XML.
+#[must_use]
+pub fn classify_appmsg_content(content: &str) -> (Option<i64>, NormalizedKind) {
+    let stripped = strip_group_speaker_prefix(content);
+    let appmsg_type = appmsg::appmsg_own_type(&stripped);
+    (appmsg_type, classify_appmsg(appmsg_type, Some(&stripped)))
 }
 
 pub fn diff_chatroom_snapshots(
@@ -200,9 +227,10 @@ fn normalize_v1(body: &Value, received_at: String) -> Result<NormalizedCallback,
         appmsg_type,
         stripped_content.as_deref(),
     );
-    let identity = new_msg_id
-        .clone()
-        .or(msg_id.clone())
+    let identity = data
+        .get("NewMsgId")
+        .and_then(ids::legacy_identity)
+        .or_else(|| data.get("MsgId").and_then(ids::legacy_identity))
         .unwrap_or_else(|| sha256_short(body));
     let dedupe_key = stable_dedupe_key("v1", &appid, &identity);
     let content_xml = if matches!(kind, NormalizedKind::System)
@@ -223,6 +251,7 @@ fn normalize_v1(body: &Value, received_at: String) -> Result<NormalizedCallback,
         type_name: Some(type_name.clone()),
         msg_id,
         new_msg_id,
+        new_msg_id_exact: false,
         msg_type,
         appmsg_type,
         from_user: from_user.clone(),
@@ -279,9 +308,10 @@ fn normalize_v2(body: &Value, received_at: String) -> Result<NormalizedCallback,
         )
     });
     let kind = classify_message(msg_type, appmsg_type, raw_content.as_deref());
-    let identity = new_msg_id
-        .clone()
-        .or(msg_id.clone())
+    let identity = body
+        .get("newMsgId")
+        .and_then(ids::legacy_identity)
+        .or_else(|| body.get("msgId").and_then(ids::legacy_identity))
         .unwrap_or_else(|| sha256_short(body));
     let dedupe_key = stable_dedupe_key("v2", &appid, &identity);
 
@@ -294,6 +324,7 @@ fn normalize_v2(body: &Value, received_at: String) -> Result<NormalizedCallback,
         type_name: msg_type.map(|value| value.to_string()),
         msg_id,
         new_msg_id,
+        new_msg_id_exact: false,
         msg_type,
         appmsg_type,
         from_user: from_user.clone(),
@@ -617,8 +648,7 @@ fn is_likely_xml(text: &str) -> bool {
 }
 
 fn parse_appmsg_type(text: &str) -> Option<i64> {
-    let re = Regex::new(r"(?is)<type>(\d+)</type>").ok()?;
-    re.captures(text)?.get(1)?.as_str().parse().ok()
+    appmsg::appmsg_own_type(text)
 }
 
 fn stable_dedupe_key(schema: &str, appid: &str, identity: &str) -> String {
@@ -799,6 +829,46 @@ mod tests {
             Some("wxid_sender")
         );
         assert!(normalized.message.is_group);
+    }
+
+    #[test]
+    fn exact_ids_keep_the_rounded_legacy_key() {
+        // A lossless sender passes every digit; the key keeps the double-rounded form that the
+        // edge's JSON.parse produced, so earlier rows and links still match.
+        let text = r#"{"Appid":"wx_test_app","Wxid":"wxid_account","TypeName":"AddMsg","Data":{"MsgId":1700000001,"NewMsgId":7203458012345725409,"MsgType":49,"FromUserName":{"string":"12345@chatroom"},"ToUserName":{"string":"wxid_account"},"Content":{"string":"wxid_sender:\n<msg><appmsg><title>好</title><refermsg><type>1</type><svrid>1</svrid></refermsg><type>57</type></appmsg></msg>"},"CreateTime":1770000000}}"#;
+        let body: Value = serde_json::from_str(text).unwrap();
+        let exact = normalize_callback_with(&body, RECEIVED_AT, true).unwrap();
+        assert_eq!(
+            exact.message.message_key,
+            "v1:wx_test_app:7203458012345725000"
+        );
+        assert_eq!(
+            exact.message.new_msg_id.as_deref(),
+            Some("7203458012345725409")
+        );
+        assert!(exact.message.new_msg_id_exact);
+        assert_eq!(exact.raw_event.dedupe_key, exact.message.message_key);
+        assert_eq!(exact.message.appmsg_type, Some(57));
+        assert_eq!(exact.message.kind, NormalizedKind::Quote);
+
+        // The old edge forwarded the rounded number: same key, flagged inexact.
+        let rounded: Value =
+            serde_json::from_str(&text.replace("7203458012345725409", "7203458012345725000"))
+                .unwrap();
+        let old = normalize_callback(&rounded, RECEIVED_AT).unwrap();
+        assert_eq!(old.message.message_key, exact.message.message_key);
+        assert!(!old.message.new_msg_id_exact);
+        // Without the flag an id that differs from its rounded form is still known exact.
+        assert!(
+            normalize_callback(&body, RECEIVED_AT)
+                .unwrap()
+                .message
+                .new_msg_id_exact
+        );
+        assert_eq!(
+            classify_appmsg_content("wxid_sender:\n<msg><appmsg><weappinfo><type>2</type></weappinfo><type>33</type></appmsg></msg>"),
+            (Some(33), NormalizedKind::MiniProgram)
+        );
     }
 
     #[test]

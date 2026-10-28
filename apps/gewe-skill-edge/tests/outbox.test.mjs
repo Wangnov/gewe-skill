@@ -157,27 +157,44 @@ test("cron 只清理已过期的外发对象，不碰其他前缀，每轮扫描
   assert.ok(f.objects.has(fresh.key));
 });
 
-test("精确消息 ID：按 message_key 从原始回调取 NewMsgId，不经 JSON.parse 取整", async () => {
+test("精确消息 ID：按 message_key 从原始回调取 NewMsgId，单条 GET 与批量 POST", async () => {
   const seen = [];
-  const row = { dedupe_key: "v1:test-app:7317561334662515000", new_msg_id: "7317561334662515389", msg_id: "1032484822", create_time: 1789756303 };
+  const rows = {
+    "v1:test-app:7317561334662515000": `{"Appid":"test-app","Data":{"MsgId":1032484822,"NewMsgId":7317561334662515389,"CreateTime":1789756303}}`,
+    "v1:test-app:12345678901234567000": `{"Appid":"test-app","Data":{"MsgId":{"i64":"7"},"NewMsgId":12345678901234567890,"CreateTime":1}}`,
+    "v1:test-app:8": `{"Appid":"test-app","Data":{"NewMsgId":7.3e+18}}`
+  };
   const db = {
     prepare(sql) {
       return {
-        bind(...values) { seen.push({ sql, values }); return this; },
-        async first() { return seen.at(-1).values[0] === row.dedupe_key ? row : null; }
+        bind(...values) { seen.push({ sql, values }); this.values = values; return this; },
+        async all() { return { results: this.values.filter((key) => key in rows).map((key) => ({ dedupe_key: key, event_json: rows[key] })) }; }
       };
     }
   };
   const f = fixture({ DB: db });
-  const found = await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`);
+  const key = "v1:test-app:7317561334662515000";
+  const found = await request(f, `/admin/message-ids?message_key=${encodeURIComponent(key)}`);
   assert.equal(found.status, 200);
-  assert.deepEqual(await found.json(), { ok: true, message_key: row.dedupe_key, new_msg_id: "7317561334662515389", msg_id: "1032484822", create_time: 1789756303 });
-  assert.match(seen[0].sql, /json_extract\(event_json, '\$\.Data\.NewMsgId'\)/);
-  assert.match(seen[0].sql, /AS TEXT/);
+  assert.deepEqual(await found.json(), { ok: true, message_key: key, new_msg_id: "7317561334662515389", msg_id: "1032484822", create_time: 1789756303 });
+  assert.match(seen[0].sql, /event_json FROM raw_events WHERE dedupe_key IN \(\?\)/);
   assert.equal((await request(f, "/admin/message-ids?message_key=v1:test-app:1")).status, 404);
   assert.equal((await request(f, "/admin/message-ids")).status, 400);
-  assert.equal((await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`, { token: null })).status, 401);
-  // 非整数（例如被存成浮点的值）不当作 ID 返回。
-  row.new_msg_id = "7.3e+18";
-  assert.equal((await (await request(f, `/admin/message-ids?message_key=${encodeURIComponent(row.dedupe_key)}`)).json()).new_msg_id, null);
+  assert.equal((await request(f, `/admin/message-ids?message_key=${encodeURIComponent(key)}`, { token: null })).status, 401);
+  // 浮点写法不是 ID，原样跳过。
+  assert.equal((await (await request(f, "/admin/message-ids?message_key=v1:test-app:8")).json()).new_msg_id, null);
+
+  const keys = [...Object.keys(rows), "v1:test-app:404"];
+  const batch = await request(f, "/admin/message-ids", { method: "POST", body: JSON.stringify({ message_keys: keys }), type: "application/json" });
+  assert.equal(batch.status, 200);
+  const result = await batch.json();
+  assert.deepEqual(result.missing, ["v1:test-app:404"]);
+  assert.deepEqual(result.items.map((item) => [item.message_key, item.new_msg_id, item.msg_id]), [
+    [key, "7317561334662515389", "1032484822"],
+    ["v1:test-app:12345678901234567000", "12345678901234567890", "7"],
+    ["v1:test-app:8", null, null]
+  ]);
+  const tooMany = Array.from({ length: 101 }, (_, index) => `v1:test-app:${index}`);
+  assert.equal((await request(f, "/admin/message-ids", { method: "POST", body: JSON.stringify({ message_keys: tooMany }), type: "application/json" })).status, 400);
+  assert.equal((await request(f, "/admin/message-ids", { method: "POST", body: "{", type: "application/json" })).status, 400);
 });

@@ -215,7 +215,8 @@ pub(super) async fn context_pagination(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{init_db, normalize_callback, write_ingest_request};
+    use crate::{init_db, write_ingest_request};
+    use gewe_skill_core::normalize_callback;
     use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 

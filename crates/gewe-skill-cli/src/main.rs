@@ -825,6 +825,33 @@ enum MaintenanceCommand {
         #[arg(long)]
         apply: bool,
     },
+    /// Recompute the kind of stored appmsg (`msg_type` 49) messages from the appmsg's own
+    /// `<type>`, fixing quotes and mini programs filed as `AppMsg`. Defaults to dry-run.
+    ReclassifyAppmsg {
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Replace rounded `newMsgId`s with exact ones from the edge's stored callbacks (kept 30
+    /// days). Message keys do not change. Defaults to dry-run.
+    BackfillExactMsgIds {
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+        /// How far back to look; the edge keeps callback text for 30 days.
+        #[arg(long, default_value_t = 31)]
+        days: i64,
+        #[arg(
+            long,
+            env = "GEWE_SKILL_EDGE_URL",
+            default_value = "https://gewe-agent.wangnov-ai.com"
+        )]
+        edge_url: String,
+        #[arg(long, env = "GEWE_SKILL_EDGE_ADMIN_TOKEN", hide_env_values = true)]
+        edge_admin_token: Option<String>,
+    },
     /// Summarize memory, attachment, voice transcript, identity, and chatroom event health.
     Status,
     /// Agent-oriented data readiness report with ordered maintenance actions.
@@ -955,6 +982,9 @@ struct EdgeExportEvent {
     raw_event_id: i64,
     received_at: String,
     body: Option<Value>,
+    /// The edge kept every digit of the body's integers.
+    #[serde(default)]
+    lossless_ids: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1561,6 +1591,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 print_json(
                     serde_json::json!({ "ok": true, "dry_run": !apply, "scanned": scanned, "changed": changed, "missing_files": missing_files, "concurrent_updates": concurrent_updates, "changes": details }),
+                )?;
+            }
+            MaintenanceCommand::ReclassifyAppmsg { dry_run: _, apply } => {
+                print_json(reclassify_appmsg(&client, !apply).await?)?;
+            }
+            MaintenanceCommand::BackfillExactMsgIds {
+                dry_run: _,
+                apply,
+                days,
+                edge_url,
+                edge_admin_token,
+            } => {
+                let token = edge_admin_token
+                    .ok_or("缺少 GEWE_SKILL_EDGE_ADMIN_TOKEN，无法读取 edge 的回调原文")?;
+                print_json(
+                    backfill_exact_msg_ids(&client, &edge_url, &token, days, !apply).await?,
                 )?;
             }
             MaintenanceCommand::Status => {
@@ -3601,6 +3647,118 @@ fn normalize_file(
     Ok(normalize_callback(&json, received_at)?.into_ingest_request())
 }
 
+/// Walk every appmsg row once, page by page, and add up the kind changes.
+async fn reclassify_appmsg(
+    client: &GeweSkillClient,
+    dry_run: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    const PAGE: u32 = 2000;
+    let mut after_id = 0;
+    let (mut scanned, mut changed, mut concurrent) = (0_u64, 0_u64, 0_u64);
+    let mut transitions = std::collections::BTreeMap::<String, u64>::new();
+    let mut samples = Vec::new();
+    loop {
+        let page = client.reclassify_appmsg(dry_run, after_id, PAGE).await?;
+        let page_scanned = page["scanned"].as_u64().unwrap_or(0);
+        scanned += page_scanned;
+        changed += page["changed"].as_u64().unwrap_or(0);
+        concurrent += page["concurrent_updates"].as_u64().unwrap_or(0);
+        if let Some(map) = page["changes"].as_object() {
+            for (transition, count) in map {
+                *transitions.entry(transition.clone()).or_default() += count.as_u64().unwrap_or(0);
+            }
+        }
+        for sample in page["samples"].as_array().into_iter().flatten() {
+            if samples.len() < 20 {
+                samples.push(sample.clone());
+            }
+        }
+        let next = page["next_after_id"].as_i64().unwrap_or(after_id);
+        if page_scanned < u64::from(PAGE) || next <= after_id {
+            break;
+        }
+        after_id = next;
+    }
+    Ok(serde_json::json!({
+        "ok": true, "dry_run": dry_run, "scanned": scanned, "changed": changed,
+        "concurrent_updates": concurrent, "changes": transitions, "samples": samples
+    }))
+}
+
+/// Exact ids for messages inside the edge's 30-day window: memory lists rows whose id is not
+/// known to be exact, the edge reads the digits from the stored callback, memory keeps only ids
+/// that round to what it already has.
+async fn backfill_exact_msg_ids(
+    client: &GeweSkillClient,
+    edge_url: &str,
+    admin_token: &str,
+    days: i64,
+    dry_run: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    const PAGE: u32 = 500;
+    const EDGE_BATCH: usize = 100;
+    let since = (chrono::Utc::now() - chrono::Duration::days(days.clamp(1, 365)))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let http = reqwest::Client::new();
+    let ids_url = format!("{}/admin/message-ids", edge_url.trim_end_matches('/'));
+    let mut after_id = 0;
+    let (mut scanned, mut candidates, mut found, mut missing) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut counts = std::collections::BTreeMap::<String, u64>::new();
+    loop {
+        let page = client
+            .exact_msg_id_candidates(&since, after_id, PAGE)
+            .await?;
+        let page_scanned = page["scanned"].as_u64().unwrap_or(0);
+        scanned += page_scanned;
+        let keys = page["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["message_key"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        candidates += keys.len() as u64;
+        for chunk in keys.chunks(EDGE_BATCH) {
+            let answer: Value = http
+                .post(&ids_url)
+                .bearer_auth(admin_token)
+                .json(&serde_json::json!({ "message_keys": chunk }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            missing += answer["missing"].as_array().map_or(0, Vec::len) as u64;
+            let items = answer["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["new_msg_id"].is_string())
+                .cloned()
+                .collect::<Vec<_>>();
+            found += items.len() as u64;
+            if items.is_empty() {
+                continue;
+            }
+            let applied = client.apply_exact_msg_ids(dry_run, &items).await?;
+            if let Some(map) = applied["counts"].as_object() {
+                for (outcome, count) in map {
+                    *counts.entry(outcome.clone()).or_default() += count.as_u64().unwrap_or(0);
+                }
+            }
+        }
+        let next = page["next_after_id"].as_i64().unwrap_or(after_id);
+        if page_scanned < u64::from(PAGE) || next <= after_id {
+            break;
+        }
+        after_id = next;
+    }
+    Ok(serde_json::json!({
+        "ok": true, "dry_run": dry_run, "since": since, "scanned": scanned,
+        "inexact_candidates": candidates, "found_on_edge": found, "missing_on_edge": missing,
+        "outcomes": counts
+    }))
+}
+
 async fn sync_edge(
     client: &GeweSkillClient,
     edge_url: &str,
@@ -3639,6 +3797,7 @@ async fn sync_edge(
             .write_raw_event(&RawCallbackRequest {
                 received_at: event.received_at.clone(),
                 body: body.clone(),
+                lossless_ids: event.lossless_ids,
             })
             .await
         {
@@ -5434,6 +5593,7 @@ mod tests {
             type_name: None,
             msg_id: None,
             new_msg_id: None,
+            new_msg_id_exact: false,
             msg_type: None,
             appmsg_type: None,
             from_user: None,

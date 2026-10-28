@@ -50,9 +50,10 @@ DELETE /admin/outbox?key=outbox/<uuid>/<name>   管理 token
 ## 精确消息 ID
 
 ```text
-GET /admin/message-ids?message_key=<message_key>   管理 token
+GET  /admin/message-ids?message_key=<message_key>   管理 token
+POST /admin/message-ids  {"message_keys":[…]}        管理 token，一次最多 100 个
 ```
 
-`JSON.parse` 会把 19 位的 NewMsgId 取整，message_key 和同步出去的消息 JSON 里都是近似值。这个接口从 D1 `raw_events.event_json`（回调原文）用 `json_extract … AS TEXT` 读出精确的 `new_msg_id`、`msg_id` 与 `create_time`，供 `gewe-skill send quote`、`record` 填 svrid。原文随 `RAW_EVENT_TTL_DAYS` 过期，找不到返回 404。
+回调用无损解析：字符串外 16 位及以上的整数字面量先改成字符串再 `JSON.parse`，`new_msg_id`、`msg_id` 是精确十进制字符串；转发给记忆层时原文原样拼进请求（带 `"lossless_ids":true`），`/admin/export` 把这些整数写回数字字面量。message_key 仍是 `String(Number(NewMsgId))` 的旧形式（取整后），与历史数据逐字一致，是不透明标识。这个接口从 D1 `raw_events.event_json`（回调原文）无损解析出 `new_msg_id`、`msg_id` 与 `create_time`，供引用、聊天记录与记忆层的 `maintenance backfill-exact-msg-ids` 使用；批量版返回 `items` 与 `missing`。原文随 `RAW_EVENT_TTL_DAYS` 过期，单条找不到返回 404。
 
 如果区域开着浏览器完整性检查，需为 `/outbox/` 加配置规则关闭它，否则 GeWe 取视频缩略图会被拦，见 `docs/deployment.md`。

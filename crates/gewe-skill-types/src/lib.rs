@@ -81,7 +81,13 @@ pub struct NormalizedMessage {
     pub kind: NormalizedKind,
     pub type_name: Option<String>,
     pub msg_id: Option<String>,
+    /// Decimal `NewMsgId`. Messages stored before 2026-10-28 carry it rounded to a double, as
+    /// the edge used to parse callbacks with `JSON.parse`; `new_msg_id_exact` tells them apart.
     pub new_msg_id: Option<String>,
+    /// Whether `new_msg_id` (and `msg_id`) hold every digit of the callback. False for rounded
+    /// values that the edge could no longer recover.
+    #[serde(default)]
+    pub new_msg_id_exact: bool,
     pub msg_type: Option<i64>,
     pub appmsg_type: Option<i64>,
     pub from_user: Option<String>,
@@ -525,6 +531,10 @@ pub struct IngestEventRequest {
 pub struct RawCallbackRequest {
     pub received_at: Timestamp,
     pub body: Value,
+    /// The sender kept every digit of the callback's integers (edge since 2026-10-28). Without
+    /// it, ids above 2^53 may be rounded and are stored as inexact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lossless_ids: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,8 +11,6 @@ static ENTITY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CDATA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<!\[CDATA\[(.*?)\]\]>").expect("cdata regex"));
-static TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<(/?)([A-Za-z_][\w:.\-]*)([^>]*?)(/?)>").expect("tag regex"));
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<i>(.*?)</i>").expect("solitaire item regex"));
 
@@ -155,14 +153,6 @@ pub(crate) fn start_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     open.find(xml).map(|found| found.as_str())
 }
 
-/// Turn CDATA into escaped text, so markup inside it cannot be mistaken for structure while
-/// plain values such as `<type><![CDATA[2001]]></type>` stay readable.
-fn without_cdata(xml: &str) -> String {
-    CDATA
-        .replace_all(xml, |caps: &regex::Captures<'_>| escape_text(&caps[1]))
-        .into_owned()
-}
-
 /// The `<appmsg>` node of a stored `<msg>`: what postAppMsg takes.
 pub(crate) fn appmsg_node(xml: &str) -> Option<&str> {
     let start = Regex::new(r"<appmsg[\s>/]").ok()?.find(xml)?.start();
@@ -172,27 +162,9 @@ pub(crate) fn appmsg_node(xml: &str) -> Option<&str> {
 
 /// The appmsg's own `<type>`, its direct child. iOS writes `<refermsg>`, `<weappinfo>` or
 /// `<patMsg>` (each with a nested `<type>`) before it, so the first `<type>` is often wrong.
+/// Same scanner as ingest uses (`gewe_skill_core::appmsg`).
 pub(crate) fn appmsg_type(xml: &str) -> Option<u32> {
-    let node = without_cdata(appmsg_node(xml)?);
-    let mut depth = 0_usize;
-    for caps in TAG.captures_iter(&node) {
-        let closing = !caps[1].is_empty();
-        let self_closing = !caps[4].is_empty();
-        let name = &caps[2];
-        if closing {
-            depth = depth.saturating_sub(1);
-            continue;
-        }
-        if depth == 1 && name == "type" && !self_closing {
-            let after = caps.get(0).expect("match").end();
-            let rest = &node[after..];
-            return rest[..rest.find("</type>")?].trim().parse().ok();
-        }
-        if !self_closing {
-            depth += 1;
-        }
-    }
-    None
+    gewe_skill_core::appmsg::appmsg_own_type(xml).and_then(|value| u32::try_from(value).ok())
 }
 
 /// Strip a group speaker prefix (`wxid_x:\n`) that WeChat puts before quoted XML.
@@ -281,15 +253,7 @@ pub(crate) fn parse_quote(xml: &str) -> Option<(String, QuoteRef)> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecordData {
     Text(String),
-    Image {
-        thumb_url: String,
-        thumb_key: String,
-        thumb_size: String,
-        data_url: String,
-        data_key: String,
-        size: String,
-        md5: String,
-    },
+    Image(RecordImage),
     Video {
         thumb_url: String,
         thumb_key: String,
@@ -306,6 +270,8 @@ pub(crate) enum RecordData {
         data_key: String,
         size: String,
         md5: String,
+        /// The file appmsg's `appid`, which clients copy into the item.
+        app_id: String,
     },
     Link {
         title: String,
@@ -314,6 +280,30 @@ pub(crate) enum RecordData {
         thumb_url: String,
         thumb_key: String,
     },
+}
+
+/// CDN references of an image message for a chat record item. WeChat stores one image as up to
+/// three CDN files: the original (`cdnbigimgurl`, `hdlength`), the mid-size copy
+/// (`cdnmidimgurl`, `length`) and the thumbnail (`cdnthumburl`, `cdnthumblength`), often under
+/// one file id. Records that clients build from the original message point `cdndataurl` at the
+/// original with `datasize` = `hdlength` and `fullmd5` = `md5` (the md5 is the original's), and
+/// list all three with their CDN file types (1 original, 2 mid, 3 thumbnail) in `<group>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct RecordImage {
+    /// The original when the message has one, else the mid-size copy.
+    pub data_url: String,
+    pub data_key: String,
+    pub size: String,
+    pub md5: String,
+    /// Whether `data_url` is a separate high-resolution original.
+    pub high_quality: bool,
+    pub mid_url: String,
+    pub mid_size: String,
+    pub thumb_url: String,
+    pub thumb_key: String,
+    pub thumb_size: String,
+    pub thumb_width: String,
+    pub thumb_height: String,
 }
 
 impl RecordData {
@@ -404,24 +394,7 @@ fn record_dataitem(index: usize, item: &RecordItem) -> String {
     );
     match &item.data {
         RecordData::Text(text) => push_tag(&mut out, "datadesc", text),
-        RecordData::Image {
-            thumb_url,
-            thumb_key,
-            thumb_size,
-            data_url,
-            data_key,
-            size,
-            md5,
-        } => {
-            push_tag(&mut out, "datafmt", "jpg");
-            push_tag(&mut out, "cdnthumburl", thumb_url);
-            push_tag(&mut out, "cdnthumbkey", thumb_key);
-            push_tag(&mut out, "thumbsize", thumb_size);
-            push_tag(&mut out, "cdndataurl", data_url);
-            push_tag(&mut out, "cdndatakey", data_key);
-            push_tag(&mut out, "datasize", size);
-            push_tag(&mut out, "fullmd5", md5);
-        }
+        RecordData::Image(image) => record_image_fields(&mut out, image),
         RecordData::Video {
             thumb_url,
             thumb_key,
@@ -447,6 +420,7 @@ fn record_dataitem(index: usize, item: &RecordItem) -> String {
             data_key,
             size,
             md5,
+            app_id,
         } => {
             push_tag(&mut out, "datatitle", title);
             push_tag(&mut out, "datafmt", ext);
@@ -454,6 +428,7 @@ fn record_dataitem(index: usize, item: &RecordItem) -> String {
             push_tag(&mut out, "cdndatakey", data_key);
             push_tag(&mut out, "datasize", size);
             push_tag(&mut out, "fullmd5", md5);
+            push_tag(&mut out, "appid", app_id);
         }
         RecordData::Link {
             title,
@@ -488,6 +463,44 @@ fn record_dataitem(index: usize, item: &RecordItem) -> String {
     out
 }
 
+/// Image item fields as WeChat clients write them for a record built from the message itself.
+fn record_image_fields(out: &mut String, image: &RecordImage) {
+    push_tag(out, "datafmt", "jpg");
+    push_tag(out, "cdnthumburl", &image.thumb_url);
+    push_tag(out, "cdnthumbkey", &image.thumb_key);
+    push_tag(out, "thumbsize", &image.thumb_size);
+    push_tag(out, "thumbwidth", &image.thumb_width);
+    push_tag(out, "thumbheight", &image.thumb_height);
+    push_tag(out, "cdndataurl", &image.data_url);
+    push_tag(out, "cdndatakey", &image.data_key);
+    push_tag(out, "fullmd5", &image.md5);
+    push_tag(out, "datasize", &image.size);
+    push_tag(out, "filetype", "1");
+    if image.high_quality {
+        push_tag(out, "ishighqualityresources", "1");
+    }
+    out.push_str("<group>");
+    push_tag(out, "fileid", &image.data_url);
+    push_tag(out, "key", &image.data_key);
+    push_tag(out, "filetype", "1");
+    push_tag(out, "filesize", &image.size);
+    push_tag(out, "filemd5", &image.md5);
+    // Without a separate original, `fileid` already is the mid-size copy.
+    if image.high_quality && !image.mid_url.is_empty() {
+        push_tag(out, "midfiletype", "2");
+        push_tag(out, "midfilesize", &image.mid_size);
+        push_tag(out, "midfileid", &image.mid_url);
+        push_tag(out, "midfilekey", &image.data_key);
+    }
+    if !image.thumb_url.is_empty() {
+        push_tag(out, "thumbfiletype", "3");
+        push_tag(out, "thumbfiletypesize", &image.thumb_size);
+        push_tag(out, "thumbfileid", &image.thumb_url);
+        push_tag(out, "thumbfilekey", &image.thumb_key);
+    }
+    out.push_str("</group>");
+}
+
 /// A chat record (19) node; `group` marks records taken from a group chat.
 pub(crate) fn record_appmsg(title: &str, items: &[RecordItem], group: bool) -> String {
     let preview = record_preview(items);
@@ -518,27 +531,39 @@ fn attr_or_empty(tag: &str, name: &str) -> String {
     attr(tag, name).unwrap_or_default()
 }
 
+fn nonempty_attr(tag: &str, name: &str) -> Option<String> {
+    attr(tag, name)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != "0")
+}
+
 /// Record data for an image message (`<img …>` attributes); `None` without CDN references.
 pub(crate) fn record_image(xml: &str) -> Option<RecordData> {
     let tag = start_tag(xml, "img")?;
-    let data_url = attr(tag, "cdnmidimgurl")
-        .filter(|v| !v.is_empty())
-        .or_else(|| attr(tag, "cdnbigimgurl"))
-        .filter(|v| !v.is_empty())?;
+    let mid_url = nonempty_attr(tag, "cdnmidimgurl").unwrap_or_default();
+    let mid_size = nonempty_attr(tag, "length").unwrap_or_default();
+    let original = nonempty_attr(tag, "cdnbigimgurl").zip(nonempty_attr(tag, "hdlength"));
+    let high_quality = original.is_some();
+    let (data_url, size) = match original {
+        Some(original) => original,
+        None if !mid_url.is_empty() => (mid_url.clone(), mid_size.clone()),
+        None => return None,
+    };
     let key = attr_or_empty(tag, "aeskey");
-    Some(RecordData::Image {
-        thumb_url: attr_or_empty(tag, "cdnthumburl"),
-        thumb_key: attr(tag, "cdnthumbaeskey")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| key.clone()),
-        thumb_size: attr_or_empty(tag, "cdnthumblength"),
+    Some(RecordData::Image(RecordImage {
         data_url,
-        data_key: key,
-        size: attr(tag, "length")
-            .or_else(|| attr(tag, "hdlength"))
-            .unwrap_or_default(),
+        data_key: key.clone(),
+        size,
         md5: attr_or_empty(tag, "md5"),
-    })
+        high_quality,
+        mid_url,
+        mid_size,
+        thumb_url: attr_or_empty(tag, "cdnthumburl"),
+        thumb_key: nonempty_attr(tag, "cdnthumbaeskey").unwrap_or(key),
+        thumb_size: attr_or_empty(tag, "cdnthumblength"),
+        thumb_width: attr_or_empty(tag, "cdnthumbwidth"),
+        thumb_height: attr_or_empty(tag, "cdnthumbheight"),
+    }))
 }
 
 /// Record data for a video message (`<videomsg …>`).
@@ -571,6 +596,9 @@ pub(crate) fn record_file(xml: &str) -> Option<RecordData> {
         data_key: tag_value(attach, "aeskey").unwrap_or_default(),
         size: tag_value(attach, "totallen").unwrap_or_default(),
         md5: tag_value(node, "md5").unwrap_or_default(),
+        app_id: start_tag(node, "appmsg")
+            .and_then(|tag| attr(tag, "appid"))
+            .unwrap_or_default(),
     })
 }
 
@@ -589,7 +617,8 @@ pub(crate) fn record_link(xml: &str) -> Option<RecordData> {
     })
 }
 
-/// A music card (type 3). `url` opens the song page, `audio_url` plays in the bubble.
+/// A music card (type 3). `url` opens the song page, `audio_url` plays in the bubble. `app_id`
+/// names the source app; WeChat shows its name and icon under the card, as on QQ 音乐 shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Music {
     pub title: String,
@@ -597,14 +626,23 @@ pub(crate) struct Music {
     pub url: String,
     pub audio_url: String,
     pub cover: Option<String>,
+    pub app_id: String,
 }
+
+/// Music apps whose WeChat appid appears in received cards (checked 2026-10-28):
+/// `(flag, appid, name)`.
+pub(crate) const MUSIC_APPS: [(&str, &str, &str); 2] = [
+    ("qq", "wx5aa333606550dfd5", "QQ音乐"),
+    ("netease", "wx8dd6ecd81906fd84", "网易云音乐"),
+];
 
 pub(crate) fn music_appmsg(music: &Music) -> String {
     let url = escape_text(&music.url);
     let audio = escape_text(&music.audio_url);
     let cover = music.cover.as_deref().map(escape_text).unwrap_or_default();
     format!(
-        "<appmsg appid=\"\" sdkver=\"0\"><title>{}</title><des>{}</des><action>view</action><type>3</type><showtype>0</showtype><url>{url}</url><lowurl>{url}</lowurl><dataurl>{audio}</dataurl><lowdataurl>{audio}</lowdataurl><thumburl>{cover}</thumburl><songalbumurl>{cover}</songalbumurl><appattach><totallen>0</totallen></appattach></appmsg>",
+        "<appmsg appid=\"{}\" sdkver=\"0\"><title>{}</title><des>{}</des><action>view</action><type>3</type><showtype>0</showtype><url>{url}</url><lowurl>{url}</lowurl><dataurl>{audio}</dataurl><lowdataurl>{audio}</lowdataurl><thumburl>{cover}</thumburl><songalbumurl>{cover}</songalbumurl><appattach><totallen>0</totallen></appattach></appmsg>",
+        escape_attr(&music.app_id),
         escape_text(&music.title),
         escape_text(&music.singer),
     )
@@ -699,6 +737,28 @@ pub(crate) struct MiniApp {
     pub display_name: String,
     /// An http(s) thumbnail when the XML carries one; most cards only have CDN references.
     pub cover: Option<String>,
+    /// The mini program's icon (`weappinfo/weappiconurl`), a last-resort cover.
+    pub icon: Option<String>,
+    /// The card's own cover on the WeChat CDN (`appattach`).
+    pub cdn_cover: Option<CdnThumb>,
+}
+
+/// A thumbnail stored on the WeChat CDN, as GeWe's downloadCdn wants it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct CdnThumb {
+    pub file_id: String,
+    pub aes_key: String,
+    pub size: String,
+}
+
+/// The cover thumbnail (`appattach/cdnthumburl`) of a stored appmsg card.
+pub(crate) fn cdn_thumb(node: &str) -> Option<CdnThumb> {
+    let attach = element_inner(node, "appattach")?;
+    Some(CdnThumb {
+        file_id: tag_value(attach, "cdnthumburl")?,
+        aes_key: tag_value(attach, "cdnthumbaeskey").or_else(|| tag_value(attach, "aeskey"))?,
+        size: tag_value(attach, "cdnthumblength").filter(|size| size != "0")?,
+    })
 }
 
 pub(crate) fn parse_miniapp(xml: &str) -> Option<MiniApp> {
@@ -719,6 +779,9 @@ pub(crate) fn parse_miniapp(xml: &str) -> Option<MiniApp> {
             .or_else(|| tag_text(node, "appname"))
             .unwrap_or_default(),
         cover,
+        icon: tag_value(info, "weappiconurl")
+            .filter(|value| value.starts_with("http://") || value.starts_with("https://")),
+        cdn_cover: cdn_thumb(node),
     })
 }
 
@@ -1037,9 +1100,11 @@ mod tests {
         assert!(info.contains("<datadesc>第一行&#x0A;第二行 ]]&gt; &lt;b&gt;</datadesc>"));
         assert!(info.contains("<dataitem datatype=\"2\""));
         assert!(info.contains(
-            "<cdndataurl>m1</cdndataurl><cdndatakey>k1</cdndatakey><datasize>99</datasize>"
+            "<cdndataurl>m1</cdndataurl><cdndatakey>k1</cdndatakey><fullmd5>d1</fullmd5><datasize>99</datasize><filetype>1</filetype><group><fileid>m1</fileid>"
         ));
-        assert!(info.contains("<cdnthumbkey>k2</cdnthumbkey>"));
+        assert!(info.contains("<cdnthumbkey>k2</cdnthumbkey><thumbsize>10</thumbsize>"));
+        assert!(info.contains("<thumbfiletype>3</thumbfiletype><thumbfiletypesize>10</thumbfiletypesize><thumbfileid>t1</thumbfileid><thumbfilekey>k2</thumbfilekey></group>"));
+        assert!(!info.contains("ishighqualityresources") && !info.contains("midfileid"));
         assert!(info.contains("<datatitle>报告 &amp; 附录.pdf</datatitle><datafmt>pdf</datafmt><cdndataurl>c1</cdndataurl>"));
         assert!(info.contains("<link>https://example.test/?a=1&amp;b=2</link>"));
         assert!(info.contains("<sourceheadurl>https://example.test/h?a=1&amp;b=2</sourceheadurl>"));
@@ -1052,6 +1117,29 @@ mod tests {
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(unique.len(), 4);
         assert!(record_image("<msg><img aeskey=\"k\"/></msg>").is_none());
+        // With an original, the item points at it: hdlength is its size and md5 its digest,
+        // and the mid-size copy is listed in <group>.
+        let RecordData::Image(hd) = record_image("<msg><img aeskey=\"k\" cdnthumburl=\"f\" cdnthumblength=\"3\" cdnthumbwidth=\"96\" cdnthumbheight=\"210\" cdnmidimgurl=\"f\" length=\"9\" cdnbigimgurl=\"f\" hdlength=\"500\" cdnhdwidth=\"0\" md5=\"d\"/></msg>").unwrap() else {
+            panic!("image");
+        };
+        assert_eq!(
+            (hd.data_url.as_str(), hd.size.as_str(), hd.high_quality),
+            ("f", "500", true)
+        );
+        assert_eq!((hd.mid_size.as_str(), hd.thumb_key.as_str()), ("9", "k"));
+        let mut fields = String::new();
+        record_image_fields(&mut fields, &hd);
+        assert!(fields.contains("<thumbwidth>96</thumbwidth><thumbheight>210</thumbheight>"));
+        assert!(fields.contains("<datasize>500</datasize><filetype>1</filetype><ishighqualityresources>1</ishighqualityresources>"));
+        assert!(fields.contains("<midfiletype>2</midfiletype><midfilesize>9</midfilesize><midfileid>f</midfileid><midfilekey>k</midfilekey>"));
+        // An empty hdlength means there is no separate original.
+        let RecordData::Image(mid) = record_image("<msg><img aeskey=\"k\" cdnmidimgurl=\"m\" length=\"9\" cdnbigimgurl=\"b\" hdlength=\"0\"/></msg>").unwrap() else {
+            panic!("image");
+        };
+        assert_eq!(
+            (mid.data_url.as_str(), mid.size.as_str(), mid.high_quality),
+            ("m", "9", false)
+        );
         assert!(record_video(
             "<msg><videomsg aeskey=\"k\" cdnvideourl=\"v\" playlength=\"3\" length=\"5\"/></msg>"
         )
@@ -1066,8 +1154,10 @@ mod tests {
             url: "https://music.example.test/song?id=1&from=a".into(),
             audio_url: "https://music.example.test/1.mp3".into(),
             cover: Some("https://music.example.test/c.jpg".into()),
+            app_id: MUSIC_APPS[0].1.into(),
         });
         assert_eq!(appmsg_type(&node), Some(3));
+        assert!(node.starts_with("<appmsg appid=\"wx5aa333606550dfd5\" sdkver=\"0\">"));
         assert!(node.contains("<title>歌名 &amp; 版本</title><des>歌手</des>"));
         assert!(node.contains("<url>https://music.example.test/song?id=1&amp;from=a</url>"));
         assert!(node.contains("<dataurl>https://music.example.test/1.mp3</dataurl>"));
@@ -1133,6 +1223,22 @@ mod tests {
         assert_eq!(mini.page_path, "pages/a?x=1&y=2");
         assert_eq!(mini.display_name, "示例小程序");
         assert_eq!(mini.cover, None);
+        assert_eq!(mini.icon, None);
+        assert_eq!(mini.cdn_cover, None);
+        let with_cover = xml.replace(
+            "</weappinfo>",
+            "<weappiconurl><![CDATA[https://example.test/icon.png]]></weappiconurl></weappinfo><appattach><cdnthumburl>305f</cdnthumburl><cdnthumblength>62585</cdnthumblength><cdnthumbaeskey>k9</cdnthumbaeskey></appattach>",
+        );
+        let mini2 = parse_miniapp(&with_cover).unwrap();
+        assert_eq!(mini2.icon.as_deref(), Some("https://example.test/icon.png"));
+        assert_eq!(
+            mini2.cdn_cover,
+            Some(CdnThumb {
+                file_id: "305f".into(),
+                aes_key: "k9".into(),
+                size: "62585".into()
+            })
+        );
         let node = appmsg_node(xml).unwrap();
         let changed = replace_page_path(&replace_text(node, "title", "新标题 <1>"), "pages/b");
         assert!(changed.contains("<title>新标题 &lt;1&gt;</title>"));

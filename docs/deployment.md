@@ -40,6 +40,19 @@ edge 未上线时，需要暂存本机媒体的发送会报“edge 还没有 /ad
 
 edge 新增只读的 `GET /admin/message-ids`（管理 token），给引用和聊天记录提供精确 NewMsgId，无需新 secret 或迁移；按上节命令重新部署 edge，再 `--deploy` 服务端 CLI。edge 未更新时这些子命令照常发送，只是 svrid 用记忆层的取整值（回执 `svrid_exact=false`）。本机包装命令识别了新的带值参数，需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
 
+## 2026-10-28 无损消息 ID 与 appmsg 类型
+
+顺序不能反：先 `scripts/deploy-oci-2026-10-15.sh --deploy` 上线记忆层与 CLI，再部署 edge（无迁移、无新 secret）。新记忆层收到旧 edge 的取整值时，再取整一次结果不变，key 一致；旧记忆层若先收到新 edge 的精确数字，会用全部数字拼 key，与 edge 的旧形式对不上，同步时产生重复消息。上线 edge 后确认新回调的 `new_msg_id` 是精确值、message_key 形态不变。之后做两项回补，`--apply` 前先给 SQLite 做一致性备份（sqlite3 backup API，放 `/opt/gewe-skill-memory/backups/`，目录 0700、文件 0600）：
+
+```bash
+gewe-skill --json maintenance reclassify-appmsg --dry-run
+gewe-skill --json maintenance reclassify-appmsg --apply
+gewe-skill --json maintenance backfill-exact-msg-ids --dry-run
+gewe-skill --json maintenance backfill-exact-msg-ids --apply
+```
+
+本机包装命令识别了 `--app`、`--appid`、`--appname`，需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.

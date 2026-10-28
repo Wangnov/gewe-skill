@@ -12,6 +12,9 @@ POST /write/raw-events
 POST /write/attachments
 POST /write/chatroom-events
 POST /write/maintenance/attachment-mime
+POST /write/maintenance/reclassify-appmsg
+POST /write/maintenance/exact-msg-ids/candidates
+POST /write/maintenance/exact-msg-ids
 POST /api/sns/fetch
 POST /api/voice/transcribe
 POST /api/voice/warm
@@ -96,6 +99,19 @@ stdout 下载不夹 JSON，校验 SHA-256；包装命令将指定文件写到本
 
 memory 入库、附件查询和下载响应按头部识别 JPEG/PNG/GIF/WebP/MP4/SILK/AMR/PDF/ZIP。魔数覆盖缺失、通用、拼写错误或矛盾的上游 MIME；未知魔数保留有效值，octst-stream 规范为 octet-stream。ZIP 容器不细分办公文档。edge 新下载也检查文件头，重放已读块后继续流式存 R2。
 
+消息 ID 与 message_key：`new_msg_id`、`msg_id` 是十进制字符串。2026-10-28 起 edge 无损解析回调，`POST /write/raw-events` 请求带 `"lossless_ids": true` 时记忆层把 `new_msg_id` 标为 `new_msg_id_exact=true`；不带时，只有能证明没被取整的值（不超过 2^53，或与自身取整形式不同）才标 true。message_key 仍按旧算法用取整后的 ID 生成，是不透明的历史标识，不要从中解析 ID。
+
+POST /write/maintenance/reclassify-appmsg 受写 token 保护，请求 `{"dry_run":true,"after_id":0,"limit":2000}`，默认 dry_run=true。按 ID 分批读 kind 属于 appmsg 系的消息，`msg_type` 49 的按 appmsg 直接子节点 `<type>` 重算 `appmsg_type` 与 kind，报告 scanned、changed、`changes`（形如 `AppMsg/1 -> Quote/57` 的计数）、samples、next_after_id；应用时同时改 `kind` 列与 message_json，并发改过的行跳过计入 concurrent_updates。
+
+POST /write/maintenance/exact-msg-ids/candidates 请求 `{"since":"<ISO 时间>","after_id":0,"limit":500}`，返回 since 之后 `new_msg_id_exact` 不为 true 的 v1/v2 消息。POST /write/maintenance/exact-msg-ids 请求 `{"dry_run":true,"items":[{"message_key","new_msg_id","msg_id"}]}`：只有精确值取整后等于已存值时才写入 `new_msg_id`、`msg_id` 并标 exact，message_key 不变；`counts` 里有 updated、already_exact、mismatched、not_found、no_exact_id、concurrent_update。CLI 串起候选、edge 批量查询与写回：
+
+```bash
+gewe maintenance reclassify-appmsg --dry-run
+gewe maintenance reclassify-appmsg --apply
+gewe maintenance backfill-exact-msg-ids --dry-run   # 默认看 31 天，--days 可改
+gewe maintenance backfill-exact-msg-ids --apply
+```
+
 POST /write/maintenance/attachment-mime 受写 token 保护，请求 `{"dry_run":true,"after_id":0,"limit":200}`，默认 dry_run=true。按 ID 分批读前 64 字节，报告 scanned、changed、missing_files、changes、next_after_id；应用时事务内同时更新 MIME 列和 attachment_json。缺失文件跳过计数。若同步任务并发更新了记录，回填跳过并计入 concurrent_updates，不覆盖新元数据；可再次运行。CLI 自动遍历所有批次：
 
 ```bash
@@ -134,10 +150,10 @@ sns export 默认刷新再导出，no-refresh 只导出已存记录；`-o -` 为
 | link | postLink | `--url --title [--desc] --thumb` |
 | card | postNameCard | 名片对象为 wxid 或好友名；nickName 默认取对方微信昵称（不用备注），可 `--nickname` |
 | miniapp | postMiniApp | `--mini-app-id --user-name --title --page-path --display-name --cover` |
-| miniapp `--from-message` | postAppMsg 或 postMiniApp | 只改 `--title`、`--page-path` 时发原节点（沿用 CDN 封面）；改 ID、归属、名称或给 `--cover` 时走 postMiniApp |
+| miniapp `--from-message` | postMiniApp | 封面依次取 `--cover`、XML 里的 http 封面、GeWe downloadCdn 取回的原封面（暂存外发目录）、小程序图标；都取不到才发原节点（postAppMsg，手机封面会空白）。回执 `cover_source` |
 | quote | postAppMsg（57） | `--message-key`（须同一会话）或 `--new-msg-id --quoted-text`；svrid 取 edge 精确值，回执带 `svrid_exact`、`quoted_type`、`text_len` |
 | record | postAppMsg（19） | `--message-keys` 逗号分隔或重复，最多 100 条，`--title`；回执 `items` |
-| music | postAppMsg（3） | `--title --url [--singer --audio-url --cover]`，链接都须 http(s) |
+| music | postAppMsg（3） | `--title --url [--singer --audio-url --cover --app qq\|netease\|kugou\|kuwo --appid --appname]`，链接都须 http(s)；`--app` 写来源 appid，酷狗、酷我需 `--appid` |
 | finder | postAppMsg（51） | `--from-message`，已存视频号分享或引用里的视频号 |
 | location | postLocation | `--from-message`，或 `--lat --lng [--label --poi --scale]` |
 | jielong | postAppMsg（53） | 群内；`--topic [条目…]` 新建，`--from-message K 一条` 追加 |
@@ -147,7 +163,7 @@ sns export 默认刷新再导出，no-refresh 只导出已存记录；`-o -` 为
 
 收件人：`wxid_*`、`gh_*`、`openim_*`、`*@openim`、`*@chatroom`、`filehelper` 视为 ID；其余调用 /api/identity/resolve。群名精确命中优先，其次精确命中的个人，都没有时要求候选唯一；`--group`、`--dm` 只在群或个人里选。不唯一或找不到时退出码 1，不发送，返回至多 5 个候选。
 
-引用与聊天记录要被引消息的精确 NewMsgId：记忆层的值经 edge `JSON.parse` 取整，CLI 调 edge `GET /admin/message-ids?message_key=` 读 D1 回调原文中的精确值（保留 30 天），取不到时退回记忆层的值。显示名用群名片、微信昵称，记忆层缺失时调 GeWe getBriefInfo；本号信息用 getProfile。这些只读调用在 `--dry-run` 时也会执行。类型细节见 [appmsg.md](appmsg.md)。
+引用与聊天记录要被引消息的精确 NewMsgId：记忆层 `new_msg_id_exact=true` 时直接用 `new_msg_id`；否则 CLI 调 edge `GET /admin/message-ids?message_key=` 读 D1 回调原文中的精确值（保留 30 天），再取不到才用记忆层的取整值（回执 `svrid_exact=false`）。显示名用群名片、微信昵称，记忆层缺失时调 GeWe getBriefInfo；本号信息用 getProfile。这些只读调用在 `--dry-run` 时也会执行。类型细节见 [appmsg.md](appmsg.md)。
 
 媒体暂存：CLI 用 edge 管理 token 调 `PUT /admin/outbox?name=&ttl=600` 拿签名 URL，填入 GeWe 请求，GeWe 返回后不论成败都 `DELETE /admin/outbox?key=`；漏删的对象由 edge 每 10 分钟的 cron 按过期时间清理。接口细节见 `apps/gewe-skill-edge/README.md`。
 

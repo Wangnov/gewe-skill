@@ -222,6 +222,16 @@ pub(super) enum SendCommand {
         /// Cover image URL; the WeChat client loads it directly.
         #[arg(long)]
         cover: Option<String>,
+        /// Source app shown under the card. qq and netease use appids seen on received cards;
+        /// kugou and kuwo have none verified yet and need --appid.
+        #[arg(long, value_enum)]
+        app: Option<MusicApp>,
+        /// Source appid (`wx` + 16 hex digits), overriding --app.
+        #[arg(long)]
+        appid: Option<String>,
+        /// Source app name for the receipt; WeChat shows the name registered for the appid.
+        #[arg(long)]
+        appname: Option<String>,
     },
     /// Re-share the finder (视频号) video of a stored share, or of the one a stored quote quotes.
     Finder {
@@ -288,6 +298,75 @@ pub(super) enum SendCommand {
     },
     /// Revoke a sent message: the newest one in the sent log, or explicit ids.
     Revoke(RevokeArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum MusicApp {
+    Qq,
+    Netease,
+    Kugou,
+    Kuwo,
+}
+
+impl MusicApp {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Qq => "qq",
+            Self::Netease => "netease",
+            Self::Kugou => "kugou",
+            Self::Kuwo => "kuwo",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Qq => "QQ音乐",
+            Self::Netease => "网易云音乐",
+            Self::Kugou => "酷狗音乐",
+            Self::Kuwo => "酷我音乐",
+        }
+    }
+}
+
+/// `(appid, name)` of the music card's source app; empty when none was asked for.
+fn music_source(
+    app: Option<MusicApp>,
+    appid: Option<String>,
+    appname: Option<String>,
+) -> SendResult<(String, String)> {
+    let known = app.and_then(|app| {
+        appmsg::MUSIC_APPS
+            .iter()
+            .find(|(flag, _, _)| *flag == app.flag())
+            .map(|(_, id, name)| ((*id).to_string(), (*name).to_string()))
+    });
+    let appid = appid
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let name = appname
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    match (appid, known, app) {
+        (Some(id), known, app) => {
+            let valid = id.len() == 18
+                && id.starts_with("wx")
+                && id[2..].chars().all(|c| c.is_ascii_hexdigit());
+            if !valid {
+                return Err("--appid 应为 wx 加 16 位十六进制".into());
+            }
+            let fallback = known
+                .map(|(_, name)| name)
+                .or(app.map(|app| app.label().to_string()));
+            Ok((id, name.or(fallback).unwrap_or_default()))
+        }
+        (None, Some((id, known_name)), _) => Ok((id, name.unwrap_or(known_name))),
+        (None, None, Some(app)) => Err(format!(
+            "{} 的 appid 还没有在收到的消息里核实过，请用 --appid 指定",
+            app.label()
+        )
+        .into()),
+        (None, None, None) => Ok((String::new(), name.unwrap_or_default())),
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -617,25 +696,7 @@ async fn appmsg_family(
             message_keys,
             title,
         } => record_send(client, hint, &to, &message_keys, title).await?,
-        SendCommand::Music {
-            to,
-            title,
-            singer,
-            url,
-            audio_url,
-            cover,
-        } => {
-            let to = resolve_target(client, &to, hint, "收件人").await?;
-            let music = appmsg::Music {
-                audio_url: audio_url.unwrap_or_else(|| url.clone()),
-                title,
-                singer,
-                url,
-                cover,
-            };
-            let plan = music_plan(&to, &music)?;
-            (to, plan)
-        }
+        command @ SendCommand::Music { .. } => music_send(client, hint, command).await?,
         SendCommand::Finder { to, from_message } => {
             let to = resolve_target(client, &to, hint, "收件人").await?;
             let plan = finder_plan(&to, &stored_message(client, &from_message).await?)?;
@@ -668,6 +729,42 @@ async fn appmsg_family(
         } => jielong_send(client, hint, &to, topic, from_message, &entries).await?,
         _ => unreachable!("appmsg_family only receives appmsg subcommands"),
     })
+}
+
+async fn music_send(
+    client: &GeweSkillClient,
+    hint: Hint,
+    command: SendCommand,
+) -> SendResult<(Target, Plan)> {
+    let SendCommand::Music {
+        to,
+        title,
+        singer,
+        url,
+        audio_url,
+        cover,
+        app,
+        appid,
+        appname,
+    } = command
+    else {
+        unreachable!("music_send only receives the music subcommand");
+    };
+    let (app_id, app_name) = music_source(app, appid, appname)?;
+    let to = resolve_target(client, &to, hint, "收件人").await?;
+    let music = appmsg::Music {
+        audio_url: audio_url.unwrap_or_else(|| url.clone()),
+        title,
+        singer,
+        url,
+        cover,
+        app_id,
+    };
+    let mut plan = music_plan(&to, &music)?;
+    if !app_name.is_empty() {
+        plan = plan.with_extra("app_name", app_name);
+    }
+    Ok((to, plan))
 }
 
 async fn text_send(
@@ -762,16 +859,34 @@ async fn forward_send(
         .detail(label(spec.source));
     plan.body.extend(spec.fields);
     if spec.needs_cover {
-        match (cover.or(spec.cover.map(Media::Url)), spec.node) {
-            (Some(cover), _) => plan = plan.media("coverImgUrl", cover),
+        let mut cover = cover.map(|cover| (cover, "flag"));
+        cover = cover.or(spec.cover.map(|url| (Media::Url(url), "card_url")));
+        let mini = plan.body["xml"].as_str().and_then(appmsg::parse_miniapp);
+        if cover.is_none() {
+            match cdn_cover(mini.as_ref().and_then(|mini| mini.cdn_cover.as_ref())).await {
+                Ok(media) => cover = Some((media, "cdn")),
+                Err(error) => plan = plan.with_extra("cover_cdn_error", error),
+            }
+        }
+        cover = cover.or_else(|| {
+            mini.and_then(|mini| mini.icon)
+                .map(|url| (Media::Url(url), "icon"))
+        });
+        match (cover, spec.node) {
+            (Some((cover, source)), _) => {
+                plan = plan
+                    .media("coverImgUrl", cover)
+                    .with_extra("cover_source", source);
+            }
             (None, Some(node)) => {
-                // No cover URL: resend the stored node, which keeps its own CDN cover.
+                // No cover at all: resend the stored node; phones may show its cover blank.
                 plan.api = "postAppMsg";
                 plan.body.remove("xml");
                 plan.body.insert("appmsg".to_string(), Value::String(node));
+                plan = plan.with_extra("cover_source", "original_node");
             }
             (None, None) => {
-                return Err("小程序消息里没有可用的封面链接，请加 --cover <URL 或路径>".into())
+                return Err("小程序消息里没有可用的封面，请加 --cover <URL 或路径>".into())
             }
         }
     }
@@ -786,9 +901,23 @@ async fn miniapp_send(
     fields: MiniAppArgs,
 ) -> SendResult<(Target, Plan)> {
     let to = resolve_target(client, to, hint, "收件人").await?;
-    let plan = match from_message {
-        Some(key) => miniapp_from_message(&to, &stored_message(client, key).await?, fields)?,
-        None => fields.into_plan(&to, appmsg::MiniApp::default())?,
+    let plan = if let Some(key) = from_message {
+        let message = stored_message(client, key).await?;
+        let xml = message_xml(&message).ok_or("这条消息没有 XML")?;
+        let mini = appmsg::parse_miniapp(&xml).ok_or("这条消息不是小程序卡片")?;
+        let cdn = if fields.cover.is_none() && mini.cover.is_none() {
+            Some(cdn_cover(mini.cdn_cover.as_ref()).await)
+        } else {
+            None
+        };
+        miniapp_from_message(&to, &message, &xml, mini, fields, cdn)?
+    } else {
+        let cover = media_arg(
+            fields.cover.as_deref().ok_or("缺少 --cover")?,
+            "cover.jpg",
+            "--cover",
+        )?;
+        fields.into_plan(&to, appmsg::MiniApp::default(), cover)?
     };
     Ok((to, plan))
 }
@@ -804,18 +933,16 @@ struct MiniAppArgs {
 }
 
 impl MiniAppArgs {
-    /// postMiniApp with flags over `base`; GeWe uploads the cover itself.
-    fn into_plan(self, to: &Target, base: appmsg::MiniApp) -> SendResult<Plan> {
+    fn changes_identity(&self) -> bool {
+        self.mini_app_id.is_some() || self.user_name.is_some() || self.display_name.is_some()
+    }
+
+    /// postMiniApp with flags over `base`; GeWe fetches the cover and uploads it itself.
+    fn into_plan(self, to: &Target, base: appmsg::MiniApp, cover: Media) -> SendResult<Plan> {
         let pick = |value: Option<String>, stored: String, flag: &str| {
             value
                 .or_else(|| (!stored.trim().is_empty()).then_some(stored))
                 .ok_or_else(|| format!("缺少 {flag}"))
-        };
-        let cover = match self.cover.as_deref() {
-            Some(value) => media_arg(value, "cover.jpg", "--cover")?,
-            None => Media::Url(base.cover.ok_or(
-                "这张小程序卡片只有微信 CDN 封面，改小程序 ID、归属或名称时需要 --cover <URL 或路径>",
-            )?),
         };
         let title = pick(self.title, base.title, "--title")?;
         Ok(Plan::new("miniapp", "postMiniApp", to)
@@ -841,25 +968,53 @@ impl MiniAppArgs {
     }
 }
 
-/// A stored card goes out as its own appmsg node, which keeps the original CDN cover; title and
-/// page may change there. Other changes need postMiniApp and a cover URL.
+/// A stored card is rebuilt through postMiniApp with its own cover: `--cover`, an http cover in
+/// the XML, or the CDN cover fetched through GeWe's downloadCdn (`cdn`), and only then the
+/// mini program's icon. Resending the stored node through postAppMsg shows a blank cover on
+/// phones (checked 2026-10-28), so that is the last resort, for cards without an app id.
 fn miniapp_from_message(
     to: &Target,
     message: &NormalizedMessage,
+    xml: &str,
+    mini: appmsg::MiniApp,
     fields: MiniAppArgs,
+    cdn: Option<Result<Media, String>>,
 ) -> SendResult<Plan> {
-    let xml = message_xml(message).ok_or("这条消息没有 XML")?;
-    let mini = appmsg::parse_miniapp(&xml).ok_or("这条消息不是小程序卡片")?;
-    if fields.mini_app_id.is_some()
-        || fields.user_name.is_some()
-        || fields.display_name.is_some()
-        || fields.cover.is_some()
-    {
-        return fields
-            .into_plan(to, mini)
-            .map(|plan| plan.with_extra("source_key", message.message_key.clone()));
+    let mut cdn_error = None;
+    let cover = match fields.cover.as_deref() {
+        Some(value) => Some((media_arg(value, "cover.jpg", "--cover")?, "flag")),
+        None => mini
+            .cover
+            .clone()
+            .map(|url| (Media::Url(url), "card_url"))
+            .or_else(|| match cdn {
+                Some(Ok(media)) => Some((media, "cdn")),
+                Some(Err(error)) => {
+                    cdn_error = Some(error);
+                    None
+                }
+                None => None,
+            })
+            .or_else(|| mini.icon.clone().map(|url| (Media::Url(url), "icon"))),
+    };
+    let has_id = fields.mini_app_id.is_some() || !mini.app_id.trim().is_empty();
+    let has_owner = fields.user_name.is_some() || !mini.user_name.trim().is_empty();
+    if let (Some((cover, source)), true, true) = (cover, has_id, has_owner) {
+        let mut plan = fields
+            .into_plan(to, mini, cover)?
+            .with_extra("source_key", message.message_key.clone())
+            .with_extra("cover_source", source);
+        if let Some(error) = cdn_error {
+            plan = plan.with_extra("cover_cdn_error", error);
+        }
+        return Ok(plan);
     }
-    let mut node = appmsg::appmsg_node(&xml)
+    if fields.changes_identity() || fields.cover.is_some() {
+        return Err(
+            "这张小程序卡片取不到封面，改小程序 ID、归属或名称时需要 --cover <URL 或路径>".into(),
+        );
+    }
+    let mut node = appmsg::appmsg_node(xml)
         .ok_or("这条消息没有 appmsg 节点")?
         .to_string();
     let title = fields.title.unwrap_or(mini.title);
@@ -867,10 +1022,66 @@ fn miniapp_from_message(
     if let Some(page) = fields.page_path {
         node = appmsg::replace_page_path(&node, &page);
     }
-    Ok(Plan::new("miniapp", "postAppMsg", to)
+    let mut plan = Plan::new("miniapp", "postAppMsg", to)
         .field("appmsg", node)
         .with_extra("source_key", message.message_key.clone())
-        .detail(title))
+        .with_extra("cover_source", "original_node");
+    if let Some(error) = cdn_error {
+        plan = plan.with_extra("cover_cdn_error", error);
+    }
+    Ok(plan.detail(title))
+}
+
+/// Largest cover accepted from the CDN; WeChat's own mini program covers are about 60-130 KB.
+const CDN_COVER_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// A card's own cover from the WeChat CDN through GeWe's downloadCdn (read only, type 3 for
+/// appmsg thumbnails; counts against the account's daily download quota). The bytes are staged
+/// in the outbox, since postMiniApp only takes a URL.
+async fn cdn_cover(thumb: Option<&appmsg::CdnThumb>) -> Result<Media, String> {
+    let thumb = thumb.ok_or("卡片没有 CDN 封面")?;
+    let gewe = Gewe::from_env().map_err(|error| error.to_string())?;
+    let mut body = Map::new();
+    for (key, value) in [
+        ("aesKey", thumb.aes_key.as_str()),
+        ("fileId", thumb.file_id.as_str()),
+        ("totalSize", thumb.size.as_str()),
+        ("type", "3"),
+        ("suffix", "jpg"),
+    ] {
+        body.insert(key.to_string(), Value::String(value.to_string()));
+    }
+    let data = gewe
+        .post_path("/gewe/v2/api/message/downloadCdn", body)
+        .await
+        .map_err(|error| format!("downloadCdn 失败：{error}"))?;
+    let url = data["fileUrl"]
+        .as_str()
+        .filter(|url| is_http_url(url))
+        .ok_or("downloadCdn 没有返回文件地址")?;
+    let response = reqwest::Client::new()
+        .get(url)
+        .timeout(Duration::from_mins(1))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("下载封面失败：{error}"))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("下载封面失败：{error}"))?;
+    if bytes.is_empty() || bytes.len() > CDN_COVER_MAX_BYTES {
+        return Err(format!("封面大小 {} 字节不可用", bytes.len()));
+    }
+    let content_type = content_type_for(&bytes, "cover.jpg");
+    if !content_type.starts_with("image/") {
+        return Err(format!("封面不是图片（{content_type}）"));
+    }
+    Ok(Media::Upload {
+        name: format!("cover.{}", image_extension(&content_type)),
+        content_type,
+        bytes: bytes.to_vec(),
+    })
 }
 
 enum QuoteSource {
@@ -1044,18 +1255,24 @@ async fn quote_sent(
     Ok(quoted)
 }
 
-/// The quoted message's newMsgId and whether it is exact. Memory keeps a rounded copy; the edge
-/// still has the callback text for 30 days.
+/// The quoted message's newMsgId and whether it is exact. Memory has every digit for messages
+/// stored since the lossless edge (and those the backfill repaired); older rows hold a rounded
+/// copy, and the edge may still have their callback text (30 days).
 async fn svrid_for(message: &NormalizedMessage) -> SendResult<(String, bool)> {
-    if let Some(exact) = exact_new_msg_id(&message.message_key).await {
-        return Ok((exact, true));
+    let (id, exact) = message_new_msg_id(message).await;
+    Ok((id.ok_or("这条消息没有 newMsgId，无法引用")?, exact))
+}
+
+/// A stored message's newMsgId: memory's when exact, else the edge's, else memory's rounded one.
+async fn message_new_msg_id(message: &NormalizedMessage) -> (Option<String>, bool) {
+    let stored = message.new_msg_id.clone().filter(|id| !id.is_empty());
+    if message.new_msg_id_exact && stored.is_some() {
+        return (stored, true);
     }
-    let stored = message
-        .new_msg_id
-        .clone()
-        .filter(|id| !id.is_empty())
-        .ok_or("这条消息没有 newMsgId，无法引用")?;
-    Ok((stored, false))
+    if let Some(exact) = exact_new_msg_id(&message.message_key).await {
+        return (Some(exact), true);
+    }
+    (stored, false)
 }
 
 /// The newest sent-log line with this newMsgId.
@@ -1230,13 +1447,8 @@ async fn record_send(
             .find(|(key, _)| *key == cache_key)
             .expect("cached")
             .1;
-        let new_msg_id = match exact_new_msg_id(&message.message_key).await {
-            Some(id) => {
-                exact += 1;
-                Some(id)
-            }
-            None => message.new_msg_id.clone(),
-        };
+        let (new_msg_id, is_exact) = message_new_msg_id(&message).await;
+        exact += usize::from(is_exact);
         let time = message
             .wechat_created_at
             .or_else(|| {
@@ -1306,13 +1518,17 @@ fn music_plan(to: &Target, music: &appmsg::Music) -> SendResult<Plan> {
             .as_deref()
             .map(|cover| require_http(cover, "--cover"))
             .transpose()?,
+        app_id: music.app_id.clone(),
     };
     if music.title.is_empty() {
         return Err("--title 不能为空".into());
     }
-    Ok(Plan::new("music", "postAppMsg", to)
-        .field("appmsg", appmsg::music_appmsg(&music))
-        .detail(music.title))
+    let mut plan =
+        Plan::new("music", "postAppMsg", to).field("appmsg", appmsg::music_appmsg(&music));
+    if !music.app_id.is_empty() {
+        plan = plan.with_extra("app_id", music.app_id.clone());
+    }
+    Ok(plan.detail(music.title))
 }
 
 /// A finder card goes out through postAppMsg: it answers with a newMsgId, so it can be revoked,
@@ -2865,9 +3081,9 @@ struct Brief {
     head: Option<String>,
 }
 
-/// Exact newMsgId of a stored message from the edge (`GET /admin/message-ids`). The edge parses
-/// callbacks with `JSON.parse`, so memory keeps `NewMsgId` rounded to a double; the raw callback
-/// text there still has every digit for 30 days. `None` when the edge cannot answer.
+/// Exact newMsgId of a stored message from the edge (`GET /admin/message-ids`), for rows memory
+/// stored rounded before the lossless edge; the callback text there lasts 30 days. `None` when
+/// the edge cannot answer.
 async fn exact_new_msg_id(message_key: &str) -> Option<String> {
     let token = env_first(&["GEWE_SKILL_EDGE_ADMIN_TOKEN"])?;
     let edge = env_first(&["GEWE_SKILL_EDGE_URL"])
@@ -3090,6 +3306,7 @@ mod tests {
             type_name: None,
             msg_id: None,
             new_msg_id: None,
+            new_msg_id_exact: false,
             msg_type: None,
             appmsg_type: None,
             from_user: None,
@@ -3629,7 +3846,7 @@ mod tests {
     fn record_items_use_native_types_or_a_text_line() {
         let image = message(NormalizedKind::Image, Some("<msg><img aeskey=\"k\" cdnthumburl=\"t\" cdnmidimgurl=\"m\" length=\"5\" md5=\"d\"/></msg>"), None);
         assert!(
-            matches!(record_data(&image), RecordData::Image { ref data_url, .. } if data_url == "m")
+            matches!(record_data(&image), RecordData::Image(ref image) if image.data_url == "m" && image.size == "5")
         );
         let bare = message(
             NormalizedKind::Image,
@@ -3675,7 +3892,7 @@ mod tests {
     }
 
     #[test]
-    fn music_location_finder_and_miniapp_plans() {
+    fn music_plans_and_source_apps() {
         let to = target("wxid_test_friend", "测试好友");
         let music = appmsg::Music {
             title: " 示例歌 ".into(),
@@ -3683,6 +3900,7 @@ mod tests {
             url: "https://music.example.test/song?id=1".into(),
             audio_url: "https://music.example.test/1.mp3".into(),
             cover: Some("ftp://bad".into()),
+            app_id: String::new(),
         };
         assert!(music_plan(&to, &music).is_err());
         let plan = music_plan(
@@ -3699,7 +3917,57 @@ mod tests {
             Some(3)
         );
         assert_eq!(plan.detail.as_deref(), Some("示例歌"));
+        assert!(plan.body["appmsg"]
+            .as_str()
+            .unwrap()
+            .starts_with("<appmsg appid=\"\""));
 
+        // Source apps: verified appids only; --appid overrides, unverified apps need it.
+        let (id, name) = music_source(Some(MusicApp::Qq), None, None).unwrap();
+        assert_eq!(
+            (id.as_str(), name.as_str()),
+            ("wx5aa333606550dfd5", "QQ音乐")
+        );
+        let (id, _) = music_source(Some(MusicApp::Netease), None, None).unwrap();
+        assert_eq!(id, "wx8dd6ecd81906fd84");
+        assert!(music_source(Some(MusicApp::Kugou), None, None).is_err());
+        let (id, name) = music_source(
+            Some(MusicApp::Kuwo),
+            Some("wx0123456789abcdef".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (id.as_str(), name.as_str()),
+            ("wx0123456789abcdef", "酷我音乐")
+        );
+        assert!(music_source(None, Some("wxbad".into()), None).is_err());
+        assert_eq!(
+            music_source(None, None, None).unwrap(),
+            (String::new(), String::new())
+        );
+        let plan = music_plan(
+            &to,
+            &appmsg::Music {
+                title: "歌".into(),
+                singer: String::new(),
+                url: "https://music.example.test/s".into(),
+                audio_url: "https://music.example.test/s.mp3".into(),
+                cover: None,
+                app_id: id,
+            },
+        )
+        .unwrap();
+        assert!(plan.body["appmsg"]
+            .as_str()
+            .unwrap()
+            .starts_with("<appmsg appid=\"wx0123456789abcdef\" sdkver=\"0\">"));
+        assert_eq!(plan.extra["app_id"], "wx0123456789abcdef");
+    }
+
+    #[test]
+    fn location_and_finder_plans() {
+        let to = target("wxid_test_friend", "测试好友");
         let plan = location_plan(
             &to,
             None,
@@ -3738,7 +4006,11 @@ mod tests {
             )
         )
         .is_err());
+    }
 
+    #[test]
+    fn miniapp_from_message_prefers_the_cards_own_cover() {
+        let to = target("wxid_test_friend", "测试好友");
         let mini_xml = "<msg><appmsg appid=\"\"><title>旧标题</title><type>33</type><sourcedisplayname>示例</sourcedisplayname><weappinfo><pagepath><![CDATA[pages/a]]></pagepath><username>gh_test@app</username><appid>wx_test</appid></weappinfo></appmsg></msg>";
         let stored = message(NormalizedKind::MiniProgram, Some(mini_xml), None);
         let fields = |title: Option<&str>, cover: Option<&str>| MiniAppArgs {
@@ -3749,26 +4021,58 @@ mod tests {
             display_name: None,
             cover: cover.map(str::to_string),
         };
-        let plan = miniapp_from_message(&to, &stored, fields(Some("新标题"), None)).unwrap();
+        let mini = || appmsg::parse_miniapp(mini_xml).unwrap();
+        let build = |fields: MiniAppArgs, cdn: Option<Result<Media, String>>| {
+            miniapp_from_message(&to, &stored, mini_xml, mini(), fields, cdn)
+        };
+        // The CDN cover comes first: rebuilt through postMiniApp with the bytes staged.
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 0x10];
+        let cdn = Media::Upload {
+            name: "cover.jpg".into(),
+            content_type: "image/jpeg".into(),
+            bytes: jpeg,
+        };
+        let plan = build(fields(Some("新标题"), None), Some(Ok(cdn))).unwrap();
+        assert_eq!(plan.api, "postMiniApp");
+        assert_eq!(plan.body["coverImgUrl"], STAGED);
+        assert_eq!(plan.uploads.len(), 1);
+        assert_eq!(plan.body["title"], "新标题");
+        assert_eq!(plan.extra["cover_source"], "cdn");
+        // Without any cover only the stored node is left, which phones may show blank.
+        let plan = build(fields(Some("新标题"), None), Some(Err("配额".into()))).unwrap();
         assert_eq!(plan.api, "postAppMsg");
         assert!(plan.body["appmsg"]
             .as_str()
             .unwrap()
             .contains("<title>新标题</title>"));
-        let plan = miniapp_from_message(
-            &to,
-            &stored,
-            fields(None, Some("https://example.test/c.jpg")),
-        )
-        .unwrap();
+        assert_eq!(plan.extra["cover_source"], "original_node");
+        assert_eq!(plan.extra["cover_cdn_error"], "配额");
+        let plan = build(fields(None, Some("https://example.test/c.jpg")), None).unwrap();
         assert_eq!(plan.api, "postMiniApp");
         assert_eq!(plan.body["miniAppId"], "wx_test");
         assert_eq!(plan.body["pagePath"], "pages/a");
         assert_eq!(plan.body["title"], "旧标题");
         assert_eq!(plan.body["coverImgUrl"], "https://example.test/c.jpg");
+        assert_eq!(plan.extra["cover_source"], "flag");
+        // The icon is the fallback when the CDN cover cannot be fetched.
+        let with_icon = mini_xml.replace(
+            "</weappinfo>",
+            "<weappiconurl>https://example.test/icon.png</weappiconurl></weappinfo>",
+        );
+        let plan = miniapp_from_message(
+            &to,
+            &stored,
+            &with_icon,
+            appmsg::parse_miniapp(&with_icon).unwrap(),
+            fields(None, None),
+            Some(Err("x".into())),
+        )
+        .unwrap();
+        assert_eq!(plan.body["coverImgUrl"], "https://example.test/icon.png");
+        assert_eq!(plan.extra["cover_source"], "icon");
         let mut changed = fields(None, None);
         changed.mini_app_id = Some("wx_other".into());
-        assert!(miniapp_from_message(&to, &stored, changed).is_err());
+        assert!(build(changed, None).is_err());
     }
 
     #[test]
@@ -3814,6 +4118,20 @@ mod tests {
         };
         assert_eq!(content, ["好", "的"]);
         assert!(parse(&["miniapp", "测试好友", "--from-message", "k"]).is_ok());
+        let SendCommand::Music { app, .. } = parse(&[
+            "music",
+            "测试好友",
+            "--title",
+            "t",
+            "--url",
+            "https://x.test",
+            "--app",
+            "qq",
+        ])
+        .unwrap() else {
+            panic!("music");
+        };
+        assert_eq!(app, Some(MusicApp::Qq));
         assert!(parse(&["jielong", "测试群", "--topic", "报名", "甲"]).is_ok());
         for invalid in [
             vec!["quote", "测试群", "好"],
@@ -3846,6 +4164,16 @@ mod tests {
             vec!["miniapp", "测试好友", "--title", "t"],
             vec!["finder", "测试好友"],
             vec!["music", "测试好友", "--title", "t"],
+            vec![
+                "music",
+                "测试好友",
+                "--title",
+                "t",
+                "--url",
+                "https://x.test",
+                "--app",
+                "spotify",
+            ],
         ] {
             assert!(parse(&invalid).is_err(), "{invalid:?}");
         }

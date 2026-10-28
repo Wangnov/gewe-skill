@@ -58,7 +58,7 @@ async function handleCallback(request, env, ctx) {
 
   let body;
   try {
-    body = JSON.parse(bodyText || "{}");
+    body = parseJsonLossless(bodyText || "{}");
   } catch (_error) {
     await recordWebhookCheck(env, bodyText, sourceIp, userAgent);
     return json({ ok: true, stored: "webhook_check", reason: "invalid_json" });
@@ -90,7 +90,7 @@ async function handleCallback(request, env, ctx) {
 
   const rawEvent = await upsertRawEvent(env, normalized, bodyText, bodySha256, rawObjectKey, sourceIp, userAgent, receivedAt);
   const message = await upsertMessage(env, normalized, rawEvent.id, receivedAt);
-  ctx.waitUntil(forwardRawEventToMemory(env, body, receivedAt));
+  ctx.waitUntil(forwardRawEventToMemory(env, bodyText, receivedAt));
 
   if (rawEvent.duplicate_count === 0) {
     await processChatroomSnapshot(env, normalized, rawEvent.id, message.id, receivedAt);
@@ -105,7 +105,8 @@ async function handleCallback(request, env, ctx) {
   return json({ ok: true, schema: normalized.schemaVersion, raw_event_id: rawEvent.id, message_id: message.id });
 }
 
-async function forwardRawEventToMemory(env, body, receivedAt) {
+// The callback text is spliced in unchanged so memory sees every digit of NewMsgId.
+async function forwardRawEventToMemory(env, bodyText, receivedAt) {
   if (!env.MEMORY_API_URL || !env.MEMORY_WRITE_TOKEN) return;
 
   try {
@@ -115,10 +116,7 @@ async function forwardRawEventToMemory(env, body, receivedAt) {
         "authorization": `Bearer ${env.MEMORY_WRITE_TOKEN}`,
         "content-type": "application/json; charset=utf-8"
       },
-      body: JSON.stringify({
-        received_at: receivedAt,
-        body
-      })
+      body: rawEventRequestText(receivedAt, bodyText)
     });
     if (!response.ok) {
       console.error("memory forward failed", response.status, (await response.text()).slice(0, 500));
@@ -153,6 +151,10 @@ async function handleAdmin(request, env, url) {
 
   if (url.pathname === "/admin/backfill-download-jobs" && request.method === "POST") {
     return handleAdminBackfillDownloadJobs(env, url);
+  }
+
+  if (url.pathname === "/admin/message-ids" && request.method === "POST") {
+    return messageIdsBatch(request, env);
   }
 
   if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
@@ -256,20 +258,26 @@ async function handleAdmin(request, env, url) {
       ORDER BY id ASC
       LIMIT ?
     `).bind(afterRawEventId, limit).all();
-    const events = (rows.results || []).map((row) => ({
-      raw_event_id: row.id,
-      received_at: row.received_at,
-      schema_version: row.schema_version,
-      appid: row.appid,
-      account_wxid: row.account_wxid,
-      type_name: row.type_name,
-      msg_id: row.msg_id,
-      new_msg_id: row.new_msg_id,
-      msg_type: row.msg_type,
-      dedupe_key: row.dedupe_key,
-      body: parseStoredEventBody(row.event_json)
-    }));
-    return json({
+    const events = (rows.results || []).map((row) => {
+      const body = parseStoredEventBody(row.event_json);
+      const ids = body ? exactIdsFromBody(body) : {};
+      return {
+        raw_event_id: row.id,
+        received_at: row.received_at,
+        schema_version: row.schema_version,
+        appid: row.appid,
+        account_wxid: row.account_wxid,
+        type_name: row.type_name,
+        msg_id: ids.msgId || row.msg_id,
+        new_msg_id: ids.newMsgId || row.new_msg_id,
+        msg_type: row.msg_type,
+        dedupe_key: row.dedupe_key,
+        // Integers in body keep every digit (the stored text is the callback as received).
+        lossless_ids: true,
+        body
+      };
+    });
+    return losslessJson({
       ok: true,
       events,
       next_after_raw_event_id: events.length ? events[events.length - 1].raw_event_id : afterRawEventId
@@ -509,29 +517,76 @@ async function handleAdmin(request, env, url) {
   return json({ ok: false, error: "not_found" }, 404);
 }
 
-// JSON.parse rounds NewMsgId (a 64-bit integer) to the nearest double, so message keys and the
-// synced message JSON carry approximate ids. The stored callback text still has the exact digits;
-// SQLite reads them as 64-bit integers. Quote and chat-record sends need the exact svrid.
+// Exact NewMsgId, MsgId and CreateTime of stored messages, read from the callback text kept in
+// D1 for RAW_EVENT_TTL_DAYS. Messages stored before the lossless parser carry rounded ids in
+// memory; quotes, chat records and the memory backfill use this to recover the digits.
 async function messageIds(env, url) {
   const key = (url.searchParams.get("message_key") || "").trim();
   if (!key) return json({ ok: false, error: "missing_message_key" }, 400);
-  const row = await env.DB.prepare(`
-    SELECT dedupe_key,
-           CAST(COALESCE(json_extract(event_json, '$.Data.NewMsgId'), json_extract(event_json, '$.newMsgId')) AS TEXT) AS new_msg_id,
-           CAST(COALESCE(json_extract(event_json, '$.Data.MsgId'), json_extract(event_json, '$.msgId')) AS TEXT) AS msg_id,
-           COALESCE(json_extract(event_json, '$.Data.CreateTime'), json_extract(event_json, '$.createTime')) AS create_time
-    FROM raw_events
-    WHERE dedupe_key = ?
-  `).bind(key).first();
-  if (!row) return json({ ok: false, error: "not_found" }, 404);
-  const digits = (value) => (typeof value === "string" && /^\d{1,20}$/.test(value) ? value : null);
-  return json({
-    ok: true,
-    message_key: row.dedupe_key,
-    new_msg_id: digits(row.new_msg_id),
-    msg_id: digits(row.msg_id),
-    create_time: row.create_time == null || !Number.isFinite(Number(row.create_time)) ? null : Number(row.create_time)
-  });
+  const [item] = await exactIdsForKeys(env, [key]);
+  if (!item) return json({ ok: false, error: "not_found" }, 404);
+  return json({ ok: true, ...item });
+}
+
+const MESSAGE_IDS_BATCH_LIMIT = 100;
+
+async function messageIdsBatch(request, env) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch (_error) {
+    return json({ ok: false, error: "invalid_json" }, 400);
+  }
+  const keys = [...new Set((Array.isArray(payload?.message_keys) ? payload.message_keys : [])
+    .map((key) => String(key ?? "").trim())
+    .filter(Boolean))];
+  if (!keys.length) return json({ ok: false, error: "missing_message_keys" }, 400);
+  if (keys.length > MESSAGE_IDS_BATCH_LIMIT) {
+    return json({ ok: false, error: "too_many_message_keys", max: MESSAGE_IDS_BATCH_LIMIT }, 400);
+  }
+  const items = await exactIdsForKeys(env, keys);
+  const found = new Set(items.map((item) => item.message_key));
+  return json({ ok: true, items, missing: keys.filter((key) => !found.has(key)) });
+}
+
+async function exactIdsForKeys(env, keys) {
+  const items = [];
+  // D1 binds at most 100 parameters per statement.
+  for (let start = 0; start < keys.length; start += 50) {
+    const chunk = keys.slice(start, start + 50);
+    const rows = await env.DB.prepare(`
+      SELECT dedupe_key, event_json FROM raw_events WHERE dedupe_key IN (${chunk.map(() => "?").join(", ")})
+    `).bind(...chunk).all();
+    for (const row of rows.results || []) {
+      const body = parseStoredEventBody(row.event_json);
+      if (!body) continue;
+      const ids = exactIdsFromBody(body);
+      items.push({
+        message_key: row.dedupe_key,
+        new_msg_id: ids.newMsgId,
+        msg_id: ids.msgId,
+        create_time: ids.createTime
+      });
+    }
+  }
+  return items;
+}
+
+function exactIdsFromBody(body) {
+  const data = body?.Data || body?.data || body || {};
+  // A JS number here was a float literal or a short integer; only safe integers are exact.
+  const digits = (value) => {
+    const raw = unwrap(value);
+    if (typeof raw === "number" && !Number.isSafeInteger(raw)) return null;
+    const text = scalar(raw);
+    return typeof text === "string" && /^-?\d{1,20}$/.test(text) ? text : null;
+  };
+  const createTime = intOrNull(unwrap(data.CreateTime ?? body?.createTime));
+  return {
+    newMsgId: digits(data.NewMsgId ?? body?.newMsgId),
+    msgId: digits(data.MsgId ?? body?.msgId),
+    createTime
+  };
 }
 
 async function putOutbox(request, env, url) {
@@ -832,7 +887,7 @@ async function requireAdmin(request, env) {
   return null;
 }
 
-function normalizeCallback(body, receivedAt) {
+export function normalizeCallback(body, receivedAt) {
   if (body && typeof body === "object" && body.Data && (body.Appid || body.Wxid || body.TypeName)) {
     return normalizeV1(body, receivedAt);
   }
@@ -868,7 +923,7 @@ function normalizeV1(body, receivedAt) {
   const conversationId = chooseV1ConversationId({ rawTypeName, contactUserName, fromUser, toUser, accountWxid, isOutgoing });
   const isGroup = isGroupConversation(conversationId) || isGroupConversation(fromUser) || isGroupConversation(toUser) || isGroupConversation(contactUserName);
   const contentText = normalizeV1ContentText({ rawTypeName, data, content });
-  const identity = newMsgId || msgId || `${Date.parse(receivedAt)}:${awaitlessHashInput(body)}`;
+  const identity = legacyIdentityField(data, "NewMsgId") || legacyIdentityField(data, "MsgId") || `${Date.parse(receivedAt)}:${awaitlessHashInput(body)}`;
   const dedupeKey = stableDedupeKey("v1", appid, identity);
 
   return {
@@ -1446,7 +1501,7 @@ async function backfillChatroomSystemEvents(env, limit) {
 
 function parseStoredEventBody(text) {
   try {
-    const value = JSON.parse(text || "{}");
+    const value = parseJsonLossless(text || "{}");
     return value?.body || value;
   } catch (_error) {
     return null;
@@ -1558,7 +1613,7 @@ function normalizeV2(body, receivedAt) {
   const content = group.content || rawContent;
   const conversationId = fromGroup || chooseConversationId({ fromUser, toUser, accountWxid, isOutgoing });
   const isGroup = isGroupConversation(fromGroup) || isGroupConversation(conversationId) || body.eventCode === "group_msg_event";
-  const identity = newMsgId || msgId || `${Date.parse(receivedAt)}:${awaitlessHashInput(body)}`;
+  const identity = legacyIdentityField(body, "newMsgId") || legacyIdentityField(body, "msgId") || `${Date.parse(receivedAt)}:${awaitlessHashInput(body)}`;
   const dedupeKey = stableDedupeKey("v2", appid, identity);
 
   return {
@@ -2117,10 +2172,202 @@ function extractGroupSpeaker(fromUser, content) {
   return { senderWxid: match[1], content: match[2] };
 }
 
+// ---- Lossless JSON --------------------------------------------------------------------------
+// JSON.parse turns integer literals into doubles, so a 19-digit NewMsgId loses its last digits
+// (…725409 becomes …725400). The scanner below quotes integer literals of 16 or more digits
+// outside strings before parsing; they come back as exact decimal strings, and the holder keys
+// they came from are remembered so they can be written out as numbers again. Message keys keep
+// the old rounded identity (see legacyIdentityField): they are opaque historical identifiers.
+const LOSSLESS_MARK = "\u0000gewe-int:";
+const LOSSLESS_MARK_JSON = /"\\u0000gewe-int:(-?\d+)"/g;
+const LONG_INTEGER_DIGITS = 16;
+const losslessIntegerKeys = new WeakMap();
+
+function quoteLongIntegers(text) {
+  let out = "";
+  let copied = 0;
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\"") {
+      index += 1;
+      while (index < text.length && text[index] !== "\"") index += text[index] === "\\" ? 2 : 1;
+      index += 1;
+      continue;
+    }
+    if (char === "-" || (char >= "0" && char <= "9")) {
+      const start = index;
+      index += 1;
+      while (index < text.length && /[0-9.eE+-]/.test(text[index])) index += 1;
+      const token = text.slice(start, index);
+      if (/^-?\d+$/.test(token) && token.replace("-", "").length >= LONG_INTEGER_DIGITS) {
+        out += `${text.slice(copied, start)}"\\u0000gewe-int:${token}"`;
+        copied = index;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return copied ? out + text.slice(copied) : text;
+}
+
+export function parseJsonLossless(text) {
+  return JSON.parse(quoteLongIntegers(String(text)), function (key, value) {
+    if (typeof value !== "string" || !value.startsWith(LOSSLESS_MARK)) return value;
+    let keys = losslessIntegerKeys.get(this);
+    if (!keys) {
+      keys = new Set();
+      losslessIntegerKeys.set(this, keys);
+    }
+    keys.add(key);
+    return value.slice(LOSSLESS_MARK.length);
+  });
+}
+
+function isLosslessInteger(holder, key) {
+  return Boolean(holder && typeof holder === "object" && losslessIntegerKeys.get(holder)?.has(String(key)));
+}
+
+// JSON text with the parsed long integers written back as bare digits.
+export function stringifyLossless(value, space) {
+  return JSON.stringify(value, function (key, item) {
+    return typeof item === "string" && isLosslessInteger(this, key) ? LOSSLESS_MARK + item : item;
+  }, space).replace(LOSSLESS_MARK_JSON, "$1");
+}
+
+// What JSON.stringify printed before the lossless parser: long integers as rounded doubles.
+function legacyNumberReplacer(key, item) {
+  return typeof item === "string" && isLosslessInteger(this, key) ? Number(item) : item;
+}
+
+// The message-key identity the edge always used: String(JSON.parse(literal)), so 19-digit ids
+// stay rounded exactly as before; ids sent as JSON strings stay as they are.
+export function legacyIdentityField(holder, key) {
+  let container = holder;
+  let field = key;
+  let value = container?.[field];
+  if (value && typeof value === "object") {
+    const inner = ["string", "buffer", "i64"].find((name) => name in value);
+    if (inner) {
+      container = value;
+      field = inner;
+      value = value[inner];
+    }
+  }
+  const text = scalar(value);
+  if (text === null) return null;
+  return isLosslessInteger(container, field) ? String(Number(text)) : text;
+}
+
+function losslessJson(payload, status = 200) {
+  return new Response(stringifyLossless(payload, 2), { status, headers: JSON_HEADERS });
+}
+
+function rawEventRequestText(receivedAt, bodyText) {
+  return `{"received_at":${JSON.stringify(receivedAt)},"lossless_ids":true,"body":${bodyText}}`;
+}
+
+// ---- appmsg type -----------------------------------------------------------------------------
+// The <type> that is a direct child of the first <appmsg>. Nested nodes carry their own <type>:
+// iOS quotes put <refermsg> first, mini programs <weappinfo>, chat records hide whole messages in
+// a CDATA <recorditem>. Tags are walked with a depth counter, skipping comments, CDATA,
+// processing instructions and declarations; gewe-skill-core has the same scanner in Rust.
+export function appmsgOwnType(xml) {
+  const text = String(xml ?? "");
+  let index = 0;
+  let depth = 0;
+  let appmsgDepth = null;
+  while ((index = text.indexOf("<", index)) >= 0) {
+    const skip = skipXmlMarkup(text, index);
+    if (skip !== null) {
+      if (skip < 0) return null;
+      index = skip;
+      continue;
+    }
+    const closing = text[index + 1] === "/";
+    const nameStart = index + 1 + (closing ? 1 : 0);
+    let nameEnd = nameStart;
+    while (nameEnd < text.length && /[A-Za-z0-9_.:-]/.test(text[nameEnd])) nameEnd += 1;
+    if (nameEnd === nameStart) {
+      index += 1;
+      continue;
+    }
+    const tagEnd = xmlTagEnd(text, nameEnd);
+    if (tagEnd < 0) return null;
+    const selfClosing = !closing && text[tagEnd - 1] === "/";
+    const name = text.slice(nameStart, nameEnd);
+    index = tagEnd + 1;
+    if (closing) {
+      depth = Math.max(0, depth - 1);
+      if (appmsgDepth === depth) return null;
+      continue;
+    }
+    if (appmsgDepth === null && name === "appmsg") {
+      if (selfClosing) return null;
+      appmsgDepth = depth;
+    } else if (appmsgDepth !== null && depth === appmsgDepth + 1 && name === "type" && !selfClosing) {
+      const value = xmlElementText(text, index);
+      if (value === null || !/^\s*-?\d+\s*$/.test(value)) return null;
+      return Number(value.trim());
+    }
+    if (!selfClosing) depth += 1;
+  }
+  return null;
+}
+
+// End index of a comment, CDATA, processing instruction or declaration starting at `index`;
+// null when there is none there, -1 when it never ends.
+function skipXmlMarkup(text, index) {
+  for (const [open, close] of [["<!--", "-->"], ["<![CDATA[", "]]>"], ["<?", "?>"], ["<!", ">"]]) {
+    if (text.startsWith(open, index)) {
+      const end = text.indexOf(close, index + open.length);
+      return end < 0 ? -1 : end + close.length;
+    }
+  }
+  return null;
+}
+
+function xmlTagEnd(text, from) {
+  let quote = null;
+  for (let index = from; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === "\"" || char === "'") {
+      quote = char;
+    } else if (char === ">") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function xmlElementText(text, from) {
+  let out = "";
+  let index = from;
+  for (;;) {
+    const next = text.indexOf("<", index);
+    if (next < 0) return null;
+    out += decodeXmlText(text.slice(index, next));
+    if (text.startsWith("<![CDATA[", next)) {
+      const end = text.indexOf("]]>", next + 9);
+      if (end < 0) return null;
+      out += text.slice(next + 9, end);
+      index = end + 3;
+    } else if (text.startsWith("<!--", next)) {
+      const end = text.indexOf("-->", next + 4);
+      if (end < 0) return null;
+      index = end + 3;
+    } else if (text.startsWith("</", next)) {
+      return out;
+    } else {
+      return null;
+    }
+  }
+}
+
 function parseAppMsgType(content) {
-  if (typeof content !== "string") return null;
-  const match = content.match(/<appmsg[\s\S]*?<type>(\d+)<\/type>/i) || content.match(/<type>(\d+)<\/type>/i);
-  return match ? Number(match[1]) : null;
+  return typeof content === "string" ? appmsgOwnType(content) : null;
 }
 
 function isGroupConversation(value) {
@@ -2166,7 +2413,7 @@ function preview(value) {
 }
 
 function awaitlessHashInput(value) {
-  return JSON.stringify(value).slice(0, 2000);
+  return JSON.stringify(value, legacyNumberReplacer).slice(0, 2000);
 }
 
 function stableDedupeKey(schemaVersion, appid, identity) {

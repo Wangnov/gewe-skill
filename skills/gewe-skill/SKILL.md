@@ -103,7 +103,7 @@ gewe send quote '测试群' --message-key '<message_key>' '收到，下午处理
 gewe send quote '测试好友' --new-msg-id '<new_msg_id>' --quoted-text '自己发过的原文' '补充一句'
 gewe send record '测试好友' --message-keys '<k1>,<k2>,<k3>' --title '会议纪要'
 gewe send miniapp '测试好友' --from-message '<message_key>'
-gewe send music '测试好友' --title '歌名' --singer '歌手' --url 'https://…' --audio-url 'https://….mp3' --cover 'https://….jpg'
+gewe send music '测试好友' --title '歌名' --singer '歌手' --url 'https://…' --audio-url 'https://….mp3' --cover 'https://….jpg' --app qq
 gewe send finder '测试好友' --from-message '<message_key>'
 gewe send location '测试好友' --lat 31.2304 --lng 121.4737 --poi '人民广场' --label '上海市黄浦区'
 gewe send jielong '测试群' --topic '周五聚餐' '我 2 位'
@@ -112,7 +112,8 @@ gewe send jielong '测试群' --from-message '<message_key>' '我 1 位'
 
 - `quote` 只能发回被引消息所在的会话；`--new-msg-id` 只引用自己发过的文字，发送记录不存正文，所以要 `--quoted-text`。引用块和聊天记录里的名字用群名片或微信昵称，不会出现你的备注。回执 `svrid_exact=false` 表示原消息超过 30 天，点引用块可能跳不到原消息。
 - `record` 按给定顺序打包，图片、视频、文件、链接保留原样，其他类型写成一行文字；默认标题“群聊的聊天记录”或“甲与乙的聊天记录”。
-- `miniapp --from-message` 复用原卡片封面，可改 `--title`、`--page-path`；改 ID、归属、名称时要给 `--cover`。
+- `miniapp --from-message` 经 GeWe 取回原卡片的 CDN 封面后走 postMiniApp，可改 `--title`、`--page-path`、ID、归属、名称；取不到时用小程序图标，`--cover` 可指定。回执 `cover_source` 说明封面来源。
+- `music --app qq|netease` 让卡片下方显示来源应用；酷狗、酷我没有核实过的 appid，要用 `--appid` 给出。
 - 接龙只能发到群里；`--from-message` 给该接龙最新的一张卡片，只写一条自己的内容。
 
 - 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频缩略图须是 PNG（GeWe 不收 JPEG），不给时服务器截开头一帧存为 PNG。链接缩略图 GeWe 限 50 KB，超过时服务器自动下载压成小 PNG。
@@ -225,6 +226,8 @@ MIME 回填属于维护操作，用户要求时才运行；先预览再应用：
 ```bash
 gewe maintenance attachment-mime-backfill --dry-run
 gewe maintenance attachment-mime-backfill --apply
+gewe maintenance reclassify-appmsg --dry-run
+gewe maintenance backfill-exact-msg-ids --dry-run
 ```
 
 ## Voice and transcripts

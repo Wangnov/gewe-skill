@@ -1,4 +1,5 @@
 mod attachment_mime;
+mod message_maintenance;
 mod message_reads;
 use message_reads::list_messages_impl;
 
@@ -11,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use gewe_skill_core::{diff_chatroom_snapshots, normalize_callback};
+use gewe_skill_core::{diff_chatroom_snapshots, normalize_callback_with};
 use gewe_skill_types::{
     ApiPage, AttachmentKind, AttachmentRecord, ChatroomEventType, ChatroomEventWriteRequest,
     ChatroomEventWriteResponse, ChatroomMember, ChatroomMemberEvent, ChatroomSnapshot,
@@ -142,6 +143,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/write/maintenance/attachment-mime",
             post(attachment_mime::backfill).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_write_token,
+            )),
+        )
+        .route(
+            "/write/maintenance/reclassify-appmsg",
+            post(message_maintenance::reclassify_appmsg).route_layer(
+                middleware::from_fn_with_state(state.clone(), require_write_token),
+            ),
+        )
+        .route(
+            "/write/maintenance/exact-msg-ids/candidates",
+            post(message_maintenance::exact_id_candidates).route_layer(
+                middleware::from_fn_with_state(state.clone(), require_write_token),
+            ),
+        )
+        .route(
+            "/write/maintenance/exact-msg-ids",
+            post(message_maintenance::apply_exact_ids).route_layer(middleware::from_fn_with_state(
                 state.clone(),
                 require_write_token,
             )),
@@ -622,7 +642,8 @@ async fn write_raw_event(
     State(state): State<SharedState>,
     Json(request): Json<RawCallbackRequest>,
 ) -> Result<Json<IngestResponse>, ApiError> {
-    let normalized = normalize_callback(&request.body, request.received_at)?;
+    let normalized =
+        normalize_callback_with(&request.body, request.received_at, request.lossless_ids)?;
     let mut ingest = normalized.into_ingest_request();
     if let Some(current) = &ingest.chatroom_snapshot {
         if let Some(previous) = latest_chatroom_snapshot(&state.db, &current.chatroom_id).await? {
