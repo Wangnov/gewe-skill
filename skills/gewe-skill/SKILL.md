@@ -1,6 +1,6 @@
 ---
 name: gewe-skill
-description: Use GeWe-backed WeChat memory for read-only Agent analysis, identity resolution, message window queries, Moments/SNS analysis, summaries, and chatroom event inspection through the gewe-skill CLI/API; send WeChat messages (text, files, media, cards, forwards, revoke) with gewe send only when the user explicitly approves the recipient and content.
+description: Use GeWe-backed WeChat memory for read-only Agent analysis, identity resolution, message window queries, Moments/SNS analysis, summaries, and chatroom event inspection through the gewe-skill CLI/API; send WeChat messages (text, files, media, cards, quotes, chat records, mini programs, forwards, revoke) with gewe send only when the user explicitly approves the recipient and content.
 ---
 
 # gewe-skill
@@ -96,10 +96,29 @@ gewe send appmsg '测试好友' ./appmsg.xml
 gewe send forward '测试群' --message-key '<message_key>'
 ```
 
+引用、聊天记录、音乐、视频号、定位、接龙（类型细节见 `docs/appmsg.md`）：
+
+```bash
+gewe send quote '测试群' --message-key '<message_key>' '收到，下午处理'
+gewe send quote '测试好友' --new-msg-id '<new_msg_id>' --quoted-text '自己发过的原文' '补充一句'
+gewe send record '测试好友' --message-keys '<k1>,<k2>,<k3>' --title '会议纪要'
+gewe send miniapp '测试好友' --from-message '<message_key>'
+gewe send music '测试好友' --title '歌名' --singer '歌手' --url 'https://…' --audio-url 'https://….mp3' --cover 'https://….jpg'
+gewe send finder '测试好友' --from-message '<message_key>'
+gewe send location '测试好友' --lat 31.2304 --lng 121.4737 --poi '人民广场' --label '上海市黄浦区'
+gewe send jielong '测试群' --topic '周五聚餐' '我 2 位'
+gewe send jielong '测试群' --from-message '<message_key>' '我 1 位'
+```
+
+- `quote` 只能发回被引消息所在的会话；`--new-msg-id` 只引用自己发过的文字，发送记录不存正文，所以要 `--quoted-text`。引用块和聊天记录里的名字用群名片或微信昵称，不会出现你的备注。回执 `svrid_exact=false` 表示原消息超过 30 天，点引用块可能跳不到原消息。
+- `record` 按给定顺序打包，图片、视频、文件、链接保留原样，其他类型写成一行文字；默认标题“群聊的聊天记录”或“甲与乙的聊天记录”。
+- `miniapp --from-message` 复用原卡片封面，可改 `--title`、`--page-path`；改 ID、归属、名称时要给 `--cover`。
+- 接龙只能发到群里；`--from-message` 给该接龙最新的一张卡片，只写一条自己的内容。
+
 - 本机文件经 SSH stdin 传到服务器，再暂存到 edge 拿临时链接交给 GeWe，接口返回后即删；`file` 默认显示原文件名，可加 `--name`。一条命令只传一个本机文件，所以 `video --thumb`、`link --thumb`、`--cover` 只接受 http(s) URL；视频缩略图须是 PNG（GeWe 不收 JPEG），不给时服务器截开头一帧存为 PNG。链接缩略图 GeWe 限 50 KB，超过时服务器自动下载压成小 PNG。
 - 只在群里出现过、没有私聊记录的人，按名字默认不发；确认是好友后加 `--dm`，或直接用 wxid。
 - 语音不是 SILK 时自动转码，超过 60 秒报错，`--truncate` 只发前 60 秒。`--at` 在该群成员里解析，正文缺 `@名字` 时自动补在开头，显示群名片或昵称，不用你的备注。
-- `forward` 复用原消息的微信 CDN 副本：图片、文件、视频、链接、小程序、文字、表情；小程序 XML 里没有封面链接时加 `--cover`。
+- `forward` 复用原消息的微信 CDN 副本：图片、文件、视频、链接、小程序、文字、表情、聊天记录、音乐、视频号、定位、名片；引用按微信习惯只转回复文字。小程序没有封面链接时改发原卡片节点，也可加 `--cover`。转账、红包、礼物不转发。
 - 回执默认一行 JSON：`ok`、`kind`、`to`（显示名）、`to_wxid`、`msg_id`、`new_msg_id`（字符串）、`create_time`，文件类另有 `name`、`bytes`；`--format text` 给一行中文。失败退出码非零，JSON 为 `{"ok":false,"error":…}`，解析失败另带 `candidates`。
 - 提示 GeWe 超时、“消息可能已经发出”时，先读该会话确认，不要直接重发。服务器 `sent.jsonl` 每次成功发送记一行（ID、名字、大小、文字长度，不记正文）。
 

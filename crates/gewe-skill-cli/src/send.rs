@@ -6,12 +6,16 @@
 //! as GeWe answers. Receipts and the sent log keep ids, names and sizes, never message text.
 
 use super::{
-    alias_matches, conversation_candidates, edge_admin_url, looks_like_stable_wechat_id,
+    alias_matches,
+    appmsg::{self, RecordData, RecordItem},
+    conversation_candidates, edge_admin_url, looks_like_stable_wechat_id,
     message_output::MessageFormat,
 };
 use clap::{Args, Subcommand};
 use gewe_skill_client::GeweSkillClient;
-use gewe_skill_core::{extract_tag, identity::merge_identity_matches, mime::detect_mime};
+use gewe_skill_core::{
+    extract_tag, identity::merge_identity_matches, message_sender_id, mime::detect_mime,
+};
 use gewe_skill_types::{IdentityMatch, NormalizedKind, NormalizedMessage};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -146,23 +150,130 @@ pub(super) enum SendCommand {
         #[arg(long)]
         nickname: Option<String>,
     },
-    /// Send a mini program card.
+    /// Send a mini program card, from a stored card (`--from-message`) or from every field.
     Miniapp {
         to: String,
+        /// `message_key` of a stored mini program card. Alone (or with --title/--page-path) it
+        /// reuses the card's own cover; changing the id, owner, name or cover goes through
+        /// postMiniApp and needs a cover URL.
         #[arg(long)]
-        mini_app_id: String,
+        from_message: Option<String>,
+        #[arg(long, required_unless_present = "from_message")]
+        mini_app_id: Option<String>,
         /// Owner id of the mini program, usually `gh_xxx@app`.
+        #[arg(long, required_unless_present = "from_message")]
+        user_name: Option<String>,
+        #[arg(long, required_unless_present = "from_message")]
+        title: Option<String>,
+        #[arg(long, required_unless_present = "from_message")]
+        page_path: Option<String>,
+        #[arg(long, required_unless_present = "from_message")]
+        display_name: Option<String>,
+        /// Cover path or http(s) URL.
+        #[arg(long, required_unless_present = "from_message")]
+        cover: Option<String>,
+    },
+    /// Reply quoting a stored message (`--message-key`) or a text you sent (`--new-msg-id`).
+    Quote {
+        to: String,
+        /// `message_key` of the quoted message; it must be in the same chat.
+        #[arg(
+            long,
+            required_unless_present = "new_msg_id",
+            conflicts_with = "new_msg_id"
+        )]
+        message_key: Option<String>,
+        /// newMsgId of a text you sent, from its receipt or the sent log.
+        #[arg(long, requires = "quoted_text")]
+        new_msg_id: Option<String>,
+        /// The quoted text for --new-msg-id; the sent log never stores message text.
         #[arg(long)]
-        user_name: String,
+        quoted_text: Option<String>,
+        /// Name shown in the quote; defaults to the group card or WeChat nickname, never your remark.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Reply text; a single `-` reads stdin.
+        #[arg(required = true)]
+        content: Vec<String>,
+    },
+    /// Bundle stored messages, in the given order, into one chat record (聊天记录).
+    Record {
+        to: String,
+        /// Comma-separated or repeated `message_key`s.
+        #[arg(long, value_delimiter = ',', required = true)]
+        message_keys: Vec<String>,
+        /// Card title; defaults to 群聊的聊天记录 or 甲与乙的聊天记录.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Send a music card (type 3) that plays inside the chat.
+    Music {
+        to: String,
         #[arg(long)]
         title: String,
+        #[arg(long, default_value = "")]
+        singer: String,
+        /// Page opened when the card is tapped.
         #[arg(long)]
-        page_path: String,
+        url: String,
+        /// Playable audio URL; defaults to --url.
         #[arg(long)]
-        display_name: String,
-        /// Cover path or http(s) URL.
+        audio_url: Option<String>,
+        /// Cover image URL; the WeChat client loads it directly.
         #[arg(long)]
-        cover: String,
+        cover: Option<String>,
+    },
+    /// Re-share the finder (视频号) video of a stored share, or of the one a stored quote quotes.
+    Finder {
+        to: String,
+        #[arg(long)]
+        from_message: String,
+    },
+    /// Send a location: a stored one (`--from-message`) or coordinates.
+    Location {
+        to: String,
+        #[arg(long, conflicts_with_all = ["lat", "lng"])]
+        from_message: Option<String>,
+        /// Latitude (WeChat's x).
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            required_unless_present = "from_message",
+            requires = "lng"
+        )]
+        lat: Option<f64>,
+        /// Longitude (WeChat's y).
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            required_unless_present = "from_message",
+            requires = "lat"
+        )]
+        lng: Option<f64>,
+        /// Address line.
+        #[arg(long)]
+        label: Option<String>,
+        /// Place name, shown in bold.
+        #[arg(long)]
+        poi: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        scale: u32,
+    },
+    /// Start a group solitaire (接龙), or add your line to a stored one.
+    Jielong {
+        to: String,
+        /// Topic of a new solitaire; `#接龙` is prepended when missing.
+        #[arg(
+            long,
+            required_unless_present = "from_message",
+            conflicts_with = "from_message"
+        )]
+        topic: Option<String>,
+        /// `message_key` of the newest card of a solitaire in this group.
+        #[arg(long)]
+        from_message: Option<String>,
+        /// Entries of a new solitaire, or exactly one line to add with --from-message.
+        entries: Vec<String>,
     },
     /// Send a raw appmsg node from a file or `-`, unchanged.
     Appmsg { to: String, input: String },
@@ -207,6 +318,12 @@ impl SendCommand {
             Self::Link { .. } => "link",
             Self::Card { .. } => "card",
             Self::Miniapp { .. } => "miniapp",
+            Self::Quote { .. } => "quote",
+            Self::Record { .. } => "record",
+            Self::Music { .. } => "music",
+            Self::Finder { .. } => "finder",
+            Self::Location { .. } => "location",
+            Self::Jielong { .. } => "jielong",
             Self::Appmsg { .. } => "appmsg",
             Self::Forward { .. } => "forward",
             Self::Revoke(_) => "revoke",
@@ -427,27 +544,13 @@ async fn dispatch(
         SendCommand::Card { to, card, nickname } => {
             card_send(client, hint, &to, &card, nickname).await?
         }
-        SendCommand::Miniapp {
-            to,
-            mini_app_id,
-            user_name,
-            title,
-            page_path,
-            display_name,
-            cover,
-        } => {
-            let to = resolve_target(client, &to, hint, "收件人").await?;
-            let cover = media_arg(&cover, "cover.jpg", "--cover")?;
-            let plan = Plan::new("miniapp", "postMiniApp", &to)
-                .field("miniAppId", mini_app_id)
-                .field("userName", user_name)
-                .field("pagePath", page_path)
-                .field("displayName", display_name)
-                .field("title", title.clone())
-                .media("coverImgUrl", cover)
-                .detail(title);
-            (to, plan)
-        }
+        command @ (SendCommand::Miniapp { .. }
+        | SendCommand::Quote { .. }
+        | SendCommand::Record { .. }
+        | SendCommand::Music { .. }
+        | SendCommand::Finder { .. }
+        | SendCommand::Location { .. }
+        | SendCommand::Jielong { .. }) => appmsg_family(client, hint, command).await?,
         SendCommand::Appmsg { to, input } => {
             let to = resolve_target(client, &to, hint, "收件人").await?;
             let plan = appmsg_plan(&to, &input)?;
@@ -461,6 +564,110 @@ async fn dispatch(
         SendCommand::Revoke(args) => revoke_plan(client, hint, args).await?,
     };
     deliver(plan, &to, options.dry_run).await
+}
+
+/// The appmsg-based subcommands: mini program, quote, chat record, music, finder, location and
+/// solitaire.
+async fn appmsg_family(
+    client: &GeweSkillClient,
+    hint: Hint,
+    command: SendCommand,
+) -> SendResult<(Target, Plan)> {
+    Ok(match command {
+        SendCommand::Miniapp {
+            to,
+            from_message,
+            mini_app_id,
+            user_name,
+            title,
+            page_path,
+            display_name,
+            cover,
+        } => {
+            let fields = MiniAppArgs {
+                mini_app_id,
+                user_name,
+                title,
+                page_path,
+                display_name,
+                cover,
+            };
+            miniapp_send(client, hint, &to, from_message.as_deref(), fields).await?
+        }
+        SendCommand::Quote {
+            to,
+            message_key,
+            new_msg_id,
+            quoted_text,
+            display_name,
+            content,
+        } => {
+            let source = match (message_key, new_msg_id) {
+                (Some(key), _) => QuoteSource::Stored(key),
+                (None, Some(id)) => QuoteSource::Sent {
+                    new_msg_id: id,
+                    text: quoted_text.unwrap_or_default(),
+                },
+                (None, None) => return Err("请给出 --message-key 或 --new-msg-id".into()),
+            };
+            quote_send(client, hint, &to, source, display_name, &content).await?
+        }
+        SendCommand::Record {
+            to,
+            message_keys,
+            title,
+        } => record_send(client, hint, &to, &message_keys, title).await?,
+        SendCommand::Music {
+            to,
+            title,
+            singer,
+            url,
+            audio_url,
+            cover,
+        } => {
+            let to = resolve_target(client, &to, hint, "收件人").await?;
+            let music = appmsg::Music {
+                audio_url: audio_url.unwrap_or_else(|| url.clone()),
+                title,
+                singer,
+                url,
+                cover,
+            };
+            let plan = music_plan(&to, &music)?;
+            (to, plan)
+        }
+        SendCommand::Finder { to, from_message } => {
+            let to = resolve_target(client, &to, hint, "收件人").await?;
+            let plan = finder_plan(&to, &stored_message(client, &from_message).await?)?;
+            (to, plan)
+        }
+        SendCommand::Location {
+            to,
+            from_message,
+            lat,
+            lng,
+            label,
+            poi,
+            scale,
+        } => {
+            let to = resolve_target(client, &to, hint, "收件人").await?;
+            let base = match from_message {
+                Some(key) => Some(stored_location(&stored_message(client, &key).await?)?),
+                None => None,
+            };
+            (
+                to.clone(),
+                location_plan(&to, base, lat.zip(lng), label, poi, scale)?,
+            )
+        }
+        SendCommand::Jielong {
+            to,
+            topic,
+            from_message,
+            entries,
+        } => jielong_send(client, hint, &to, topic, from_message, &entries).await?,
+        _ => unreachable!("appmsg_family only receives appmsg subcommands"),
+    })
 }
 
 async fn text_send(
@@ -555,11 +762,671 @@ async fn forward_send(
         .detail(label(spec.source));
     plan.body.extend(spec.fields);
     if spec.needs_cover {
-        let cover = cover
-            .or(spec.cover.map(Media::Url))
-            .ok_or("小程序消息里没有可用的封面链接，请加 --cover <URL 或路径>")?;
-        plan = plan.media("coverImgUrl", cover);
+        match (cover.or(spec.cover.map(Media::Url)), spec.node) {
+            (Some(cover), _) => plan = plan.media("coverImgUrl", cover),
+            (None, Some(node)) => {
+                // No cover URL: resend the stored node, which keeps its own CDN cover.
+                plan.api = "postAppMsg";
+                plan.body.remove("xml");
+                plan.body.insert("appmsg".to_string(), Value::String(node));
+            }
+            (None, None) => {
+                return Err("小程序消息里没有可用的封面链接，请加 --cover <URL 或路径>".into())
+            }
+        }
     }
+    Ok((to, plan))
+}
+
+async fn miniapp_send(
+    client: &GeweSkillClient,
+    hint: Hint,
+    to: &str,
+    from_message: Option<&str>,
+    fields: MiniAppArgs,
+) -> SendResult<(Target, Plan)> {
+    let to = resolve_target(client, to, hint, "收件人").await?;
+    let plan = match from_message {
+        Some(key) => miniapp_from_message(&to, &stored_message(client, key).await?, fields)?,
+        None => fields.into_plan(&to, appmsg::MiniApp::default())?,
+    };
+    Ok((to, plan))
+}
+
+/// Mini program fields from flags; `None` keeps the stored card's value.
+struct MiniAppArgs {
+    mini_app_id: Option<String>,
+    user_name: Option<String>,
+    title: Option<String>,
+    page_path: Option<String>,
+    display_name: Option<String>,
+    cover: Option<String>,
+}
+
+impl MiniAppArgs {
+    /// postMiniApp with flags over `base`; GeWe uploads the cover itself.
+    fn into_plan(self, to: &Target, base: appmsg::MiniApp) -> SendResult<Plan> {
+        let pick = |value: Option<String>, stored: String, flag: &str| {
+            value
+                .or_else(|| (!stored.trim().is_empty()).then_some(stored))
+                .ok_or_else(|| format!("缺少 {flag}"))
+        };
+        let cover = match self.cover.as_deref() {
+            Some(value) => media_arg(value, "cover.jpg", "--cover")?,
+            None => Media::Url(base.cover.ok_or(
+                "这张小程序卡片只有微信 CDN 封面，改小程序 ID、归属或名称时需要 --cover <URL 或路径>",
+            )?),
+        };
+        let title = pick(self.title, base.title, "--title")?;
+        Ok(Plan::new("miniapp", "postMiniApp", to)
+            .field(
+                "miniAppId",
+                pick(self.mini_app_id, base.app_id, "--mini-app-id")?,
+            )
+            .field(
+                "userName",
+                pick(self.user_name, base.user_name, "--user-name")?,
+            )
+            .field(
+                "pagePath",
+                pick(self.page_path, base.page_path, "--page-path")?,
+            )
+            .field(
+                "displayName",
+                pick(self.display_name, base.display_name, "--display-name")?,
+            )
+            .field("title", title.clone())
+            .media("coverImgUrl", cover)
+            .detail(title))
+    }
+}
+
+/// A stored card goes out as its own appmsg node, which keeps the original CDN cover; title and
+/// page may change there. Other changes need postMiniApp and a cover URL.
+fn miniapp_from_message(
+    to: &Target,
+    message: &NormalizedMessage,
+    fields: MiniAppArgs,
+) -> SendResult<Plan> {
+    let xml = message_xml(message).ok_or("这条消息没有 XML")?;
+    let mini = appmsg::parse_miniapp(&xml).ok_or("这条消息不是小程序卡片")?;
+    if fields.mini_app_id.is_some()
+        || fields.user_name.is_some()
+        || fields.display_name.is_some()
+        || fields.cover.is_some()
+    {
+        return fields
+            .into_plan(to, mini)
+            .map(|plan| plan.with_extra("source_key", message.message_key.clone()));
+    }
+    let mut node = appmsg::appmsg_node(&xml)
+        .ok_or("这条消息没有 appmsg 节点")?
+        .to_string();
+    let title = fields.title.unwrap_or(mini.title);
+    node = appmsg::replace_text(&node, "title", &title);
+    if let Some(page) = fields.page_path {
+        node = appmsg::replace_page_path(&node, &page);
+    }
+    Ok(Plan::new("miniapp", "postAppMsg", to)
+        .field("appmsg", node)
+        .with_extra("source_key", message.message_key.clone())
+        .detail(title))
+}
+
+enum QuoteSource {
+    Stored(String),
+    Sent { new_msg_id: String, text: String },
+}
+
+/// WeChat's raw type for the `<refermsg>` of a stored message.
+fn refer_type(message: &NormalizedMessage) -> SendResult<i64> {
+    Ok(match message.kind {
+        NormalizedKind::Text => 1,
+        NormalizedKind::Image => 3,
+        NormalizedKind::Voice => 34,
+        NormalizedKind::ContactCard => 42,
+        NormalizedKind::Video => 43,
+        NormalizedKind::Emoji => 47,
+        NormalizedKind::Location => 48,
+        NormalizedKind::File
+        | NormalizedKind::FileNotice
+        | NormalizedKind::Link
+        | NormalizedKind::ChatRecord
+        | NormalizedKind::MiniProgram
+        | NormalizedKind::Quote
+        | NormalizedKind::AppMsg => 49,
+        ref kind => return Err(format!("这类消息（{kind:?}）不能引用").into()),
+    })
+}
+
+fn refer_label(kind: i64) -> &'static str {
+    match kind {
+        1 => "文字",
+        3 => "图片",
+        34 => "语音",
+        42 => "名片",
+        43 => "视频",
+        47 => "表情",
+        48 => "位置",
+        _ => "appmsg",
+    }
+}
+
+async fn quote_send(
+    client: &GeweSkillClient,
+    hint: Hint,
+    to: &str,
+    source: QuoteSource,
+    display_name: Option<String>,
+    words: &[String],
+) -> SendResult<(Target, Plan)> {
+    let to = resolve_target(client, to, hint, "收件人").await?;
+    let reply = text_content(words)?;
+    let display_name = display_name.filter(|name| !name.trim().is_empty());
+    let (quoted, exact, source_key) = match source {
+        QuoteSource::Stored(key) => {
+            let (quoted, exact) = quote_stored(client, &to, &key, display_name).await?;
+            (quoted, exact, Some(key))
+        }
+        QuoteSource::Sent { new_msg_id, text } => (
+            quote_sent(&to, &new_msg_id, text, display_name).await?,
+            true,
+            None,
+        ),
+    };
+    let chars = reply.chars().count();
+    let mut plan = Plan::new("quote", "postAppMsg", &to)
+        .field("appmsg", appmsg::quote_appmsg(&reply, &quoted))
+        .with_extra("text_len", chars)
+        .with_extra("quoted_type", quoted.kind)
+        .with_extra("svrid_exact", exact)
+        .detail(format!("{chars} 字，引用{}", refer_label(quoted.kind)));
+    if let Some(key) = source_key {
+        plan = plan.with_extra("source_key", key);
+    }
+    Ok((to, plan))
+}
+
+/// The `<refermsg>` for a stored message in the same chat, and whether its svrid is exact.
+async fn quote_stored(
+    client: &GeweSkillClient,
+    to: &Target,
+    key: &str,
+    display_name: Option<String>,
+) -> SendResult<(appmsg::QuoteRef, bool)> {
+    let message = stored_message(client, key).await?;
+    let chat = message.conversation_id.clone().unwrap_or_default();
+    if chat != to.wxid {
+        return Err(format!(
+            "被引用的消息在 {chat}，引用回复只能发回同一会话 {}",
+            to.wxid
+        )
+        .into());
+    }
+    let sender = message_sender_id(&message)
+        .ok_or("这条消息没有发送者，无法引用")?
+        .to_string();
+    let room = message.is_group.then_some(chat.as_str());
+    let name = match display_name {
+        Some(name) => name,
+        None => public_person(client, &sender, room).await.name,
+    };
+    let content = if message.kind == NormalizedKind::Text {
+        message_text(&message).ok_or("这条文字消息没有内容")?
+    } else {
+        message_xml(&message).ok_or("这条消息没有可引用的 XML")?
+    };
+    let (svrid, exact) = svrid_for(&message).await?;
+    let quoted = appmsg::QuoteRef {
+        kind: refer_type(&message)?,
+        svrid,
+        fromusr: room.map_or_else(|| sender.clone(), str::to_string),
+        chatusr: sender,
+        displayname: name,
+        content,
+        msgsource: message.msg_source.clone(),
+        createtime: message.wechat_created_at,
+    };
+    Ok((quoted, exact))
+}
+
+/// The `<refermsg>` for a text we sent; the sent log has its ids but never its text.
+async fn quote_sent(
+    to: &Target,
+    new_msg_id: &str,
+    text: String,
+    display_name: Option<String>,
+) -> SendResult<appmsg::QuoteRef> {
+    let new_msg_id = new_msg_id.trim().to_string();
+    if new_msg_id.is_empty() || !new_msg_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err("--new-msg-id 应为数字".into());
+    }
+    if text.trim().is_empty() {
+        return Err("--quoted-text 不能为空".into());
+    }
+    let record = sent_record(&new_msg_id);
+    if let Some(record) = &record {
+        let sent_to = record["to_wxid"].as_str().unwrap_or_default();
+        if sent_to != to.wxid {
+            return Err(format!(
+                "newMsgId {new_msg_id} 是发给 {sent_to} 的，引用回复只能发回同一会话"
+            )
+            .into());
+        }
+        let kind = record["kind"].as_str().unwrap_or_default();
+        let source_kind = record["source_kind"].as_str().unwrap_or(kind);
+        if kind != "text" && !(kind == "forward" && source_kind == "text") {
+            return Err(format!(
+                "newMsgId {new_msg_id} 是{}，只能用 --new-msg-id 引用自己发的文字",
+                label(kind)
+            )
+            .into());
+        }
+    }
+    let me = Gewe::from_env()?.self_profile().await?;
+    let quoted = appmsg::QuoteRef {
+        kind: 1,
+        svrid: new_msg_id,
+        fromusr: if to.is_group() {
+            to.wxid.clone()
+        } else {
+            me.wxid.clone()
+        },
+        chatusr: me.wxid,
+        displayname: display_name.unwrap_or(me.name),
+        content: text,
+        msgsource: None,
+        createtime: record
+            .as_ref()
+            .and_then(|record| record["create_time"].as_i64())
+            .filter(|time| *time > 0),
+    };
+    Ok(quoted)
+}
+
+/// The quoted message's newMsgId and whether it is exact. Memory keeps a rounded copy; the edge
+/// still has the callback text for 30 days.
+async fn svrid_for(message: &NormalizedMessage) -> SendResult<(String, bool)> {
+    if let Some(exact) = exact_new_msg_id(&message.message_key).await {
+        return Ok((exact, true));
+    }
+    let stored = message
+        .new_msg_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .ok_or("这条消息没有 newMsgId，无法引用")?;
+    Ok((stored, false))
+}
+
+/// The newest sent-log line with this newMsgId.
+fn sent_record(new_msg_id: &str) -> Option<Value> {
+    read_sent_records(&sent_log_path(), SENT_LOG_TAIL_BYTES * 4)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find(|record| record["kind"] != "revoke" && id_text(&record["new_msg_id"]) == new_msg_id)
+}
+
+/// Shown name and avatar of a person: group card, then WeChat nickname. Your private remark
+/// never appears, because quotes and records show this name to everyone in the chat.
+struct Person {
+    name: String,
+    head: Option<String>,
+}
+
+fn raw_head(raw: Option<&Value>) -> Option<String> {
+    let raw = raw?;
+    ["smallHeadImgUrl", "bigHeadImgUrl"]
+        .into_iter()
+        .find_map(|key| nonempty(raw[key].as_str()))
+}
+
+async fn public_person(client: &GeweSkillClient, wxid: &str, room: Option<&str>) -> Person {
+    let profile = client.identity_profile(wxid, room).await.ok();
+    let member = profile
+        .as_ref()
+        .and_then(|profile| profile.chatroom_member.as_ref())
+        .filter(|_| room.is_some());
+    let contact = profile
+        .as_ref()
+        .and_then(|profile| profile.contact.as_ref());
+    let mut name = member
+        .and_then(|member| {
+            nonempty(member.display_name.as_deref())
+                .or_else(|| nonempty(member.nickname.as_deref()))
+        })
+        .or_else(|| contact.and_then(|contact| nonempty(contact.nickname.as_deref())));
+    let mut head = member
+        .and_then(|member| raw_head(member.raw.as_ref()))
+        .or_else(|| contact.and_then(|contact| raw_head(contact.raw.as_ref())));
+    if name.is_none() || head.is_none() {
+        if let Ok(gewe) = Gewe::from_env() {
+            if let Some(brief) = gewe.brief_info(wxid).await {
+                name = name.or(brief.name);
+                head = head.or(brief.head);
+            }
+        }
+    }
+    Person {
+        name: name.unwrap_or_else(|| wxid.to_string()),
+        head,
+    }
+}
+
+/// Record data for one stored message; types without a native record item become a text line.
+fn record_data(message: &NormalizedMessage) -> RecordData {
+    let xml = message_xml(message).unwrap_or_default();
+    let title = || appmsg::tag_text(&xml, "title").unwrap_or_default();
+    let text = |label: &str, detail: String| {
+        RecordData::Text(if detail.trim().is_empty() {
+            label.to_string()
+        } else {
+            format!("{label} {}", detail.trim())
+        })
+    };
+    let own_type = appmsg::appmsg_type(&xml);
+    match message.kind {
+        NormalizedKind::Text => RecordData::Text(message_text(message).unwrap_or_default()),
+        NormalizedKind::Image => {
+            appmsg::record_image(&xml).unwrap_or_else(|| text("[图片]", String::new()))
+        }
+        NormalizedKind::Video => {
+            appmsg::record_video(&xml).unwrap_or_else(|| text("[视频]", String::new()))
+        }
+        NormalizedKind::File => {
+            appmsg::record_file(&xml).unwrap_or_else(|| text("[文件]", title()))
+        }
+        NormalizedKind::Link => {
+            appmsg::record_link(&xml).unwrap_or_else(|| text("[链接]", title()))
+        }
+        NormalizedKind::Voice => text("[语音]", String::new()),
+        NormalizedKind::Emoji => text("[动画表情]", String::new()),
+        NormalizedKind::Location => text(
+            "[位置]",
+            appmsg::parse_location(&xml)
+                .map(|place| place.poiname)
+                .unwrap_or_default(),
+        ),
+        NormalizedKind::ContactCard => text(
+            "[名片]",
+            appmsg::parse_card(&xml)
+                .map(|(_, name)| name)
+                .unwrap_or_default(),
+        ),
+        NormalizedKind::MiniProgram => text("[小程序]", title()),
+        NormalizedKind::ChatRecord => text("[聊天记录]", title()),
+        _ if own_type == Some(57) => RecordData::Text(title()),
+        _ => match own_type {
+            Some(51) => text(
+                "[视频号]",
+                appmsg::finder_feed(&xml)
+                    .map(|feed| appmsg::finder_summary(&feed).0)
+                    .unwrap_or_default(),
+            ),
+            Some(3 | 76) => text("[音乐]", title()),
+            Some(33 | 36) => text("[小程序]", title()),
+            Some(53) => RecordData::Text(title()),
+            _ => text("[消息]", title()),
+        },
+    }
+}
+
+fn local_time_label(time: i64) -> String {
+    let zone: chrono_tz::Tz = std::env::var("TZ")
+        .ok()
+        .and_then(|name| name.trim_start_matches(':').parse().ok())
+        .unwrap_or(chrono_tz::Asia::Shanghai);
+    chrono::DateTime::from_timestamp(time, 0)
+        .map(|time| {
+            time.with_timezone(&zone)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+const RECORD_MAX_ITEMS: usize = 100;
+
+async fn record_send(
+    client: &GeweSkillClient,
+    hint: Hint,
+    to: &str,
+    keys: &[String],
+    title: Option<String>,
+) -> SendResult<(Target, Plan)> {
+    let to = resolve_target(client, to, hint, "收件人").await?;
+    let keys = keys
+        .iter()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Err("--message-keys 为空".into());
+    }
+    if keys.len() > RECORD_MAX_ITEMS {
+        return Err(format!("一份聊天记录最多 {RECORD_MAX_ITEMS} 条").into());
+    }
+    let mut people: Vec<((String, Option<String>), Person)> = Vec::new();
+    let mut chats = Vec::<(String, bool)>::new();
+    let mut items = Vec::new();
+    let mut exact = 0_usize;
+    for key in &keys {
+        let message = stored_message(client, key).await?;
+        let sender = message_sender_id(&message)
+            .ok_or_else(|| format!("消息 {key} 没有发送者"))?
+            .to_string();
+        let chat = message.conversation_id.clone().unwrap_or_default();
+        if !chats.iter().any(|(id, _)| *id == chat) {
+            chats.push((chat.clone(), message.is_group));
+        }
+        let room = message.is_group.then(|| chat.clone());
+        let cache_key = (sender.clone(), room.clone());
+        if !people.iter().any(|(key, _)| *key == cache_key) {
+            let person = public_person(client, &sender, room.as_deref()).await;
+            people.push((cache_key.clone(), person));
+        }
+        let person = &people
+            .iter()
+            .find(|(key, _)| *key == cache_key)
+            .expect("cached")
+            .1;
+        let new_msg_id = match exact_new_msg_id(&message.message_key).await {
+            Some(id) => {
+                exact += 1;
+                Some(id)
+            }
+            None => message.new_msg_id.clone(),
+        };
+        let time = message
+            .wechat_created_at
+            .or_else(|| {
+                chrono::DateTime::parse_from_rfc3339(&message.received_at)
+                    .ok()
+                    .map(|time| time.timestamp())
+            })
+            .unwrap_or_default();
+        items.push(RecordItem {
+            name: person.name.clone(),
+            head_url: person.head.clone(),
+            time,
+            time_label: local_time_label(time),
+            new_msg_id,
+            data: record_data(&message),
+        });
+    }
+    let group = chats.iter().any(|(_, group)| *group);
+    let title = match title.filter(|title| !title.trim().is_empty()) {
+        Some(title) => title,
+        None => record_title(client, &chats).await,
+    };
+    let count = items.len();
+    let plan = Plan::new("record", "postAppMsg", &to)
+        .field("appmsg", appmsg::record_appmsg(&title, &items, group))
+        .with_extra("items", count)
+        .with_extra("svrid_exact", exact == count)
+        .detail(format!("{count} 条"));
+    Ok((to, plan))
+}
+
+/// WeChat's default titles: 群聊的聊天记录, or 甲与乙的聊天记录 for one private chat.
+async fn record_title(client: &GeweSkillClient, chats: &[(String, bool)]) -> String {
+    match chats {
+        [(chat, false)] => {
+            let other = public_person(client, chat, None).await.name;
+            let me = match Gewe::from_env() {
+                Ok(gewe) => gewe.self_profile().await.ok().map(|me| me.name),
+                Err(_) => None,
+            };
+            match me {
+                Some(me) => format!("{me}与{other}的聊天记录"),
+                None => format!("{other}的聊天记录"),
+            }
+        }
+        _ if chats.iter().all(|(_, group)| *group) => "群聊的聊天记录".to_string(),
+        _ => "聊天记录".to_string(),
+    }
+}
+
+fn require_http(value: &str, flag: &str) -> SendResult<String> {
+    if is_http_url(value) {
+        Ok(value.trim().to_string())
+    } else {
+        Err(format!("{flag} 需要 http(s) 链接").into())
+    }
+}
+
+fn music_plan(to: &Target, music: &appmsg::Music) -> SendResult<Plan> {
+    let music = appmsg::Music {
+        title: music.title.trim().to_string(),
+        singer: music.singer.trim().to_string(),
+        url: require_http(&music.url, "--url")?,
+        audio_url: require_http(&music.audio_url, "--audio-url")?,
+        cover: music
+            .cover
+            .as_deref()
+            .map(|cover| require_http(cover, "--cover"))
+            .transpose()?,
+    };
+    if music.title.is_empty() {
+        return Err("--title 不能为空".into());
+    }
+    Ok(Plan::new("music", "postAppMsg", to)
+        .field("appmsg", appmsg::music_appmsg(&music))
+        .detail(music.title))
+}
+
+/// A finder card goes out through postAppMsg: it answers with a newMsgId, so it can be revoked,
+/// while sendFinderMsg answers without one.
+fn finder_plan(to: &Target, message: &NormalizedMessage) -> SendResult<Plan> {
+    let xml = message_xml(message).ok_or("这条消息没有 XML")?;
+    let feed = appmsg::finder_feed(&xml).ok_or("这条消息里没有视频号内容")?;
+    let (author, _) = appmsg::finder_summary(&feed);
+    Ok(Plan::new("finder", "postAppMsg", to)
+        .field("appmsg", appmsg::finder_appmsg(&feed))
+        .with_extra("source_key", message.message_key.clone())
+        .detail(author))
+}
+
+fn stored_location(message: &NormalizedMessage) -> SendResult<appmsg::Location> {
+    message_xml(message)
+        .as_deref()
+        .and_then(appmsg::parse_location)
+        .ok_or_else(|| "这条消息里没有位置".into())
+}
+
+fn location_plan(
+    to: &Target,
+    base: Option<appmsg::Location>,
+    coordinates: Option<(f64, f64)>,
+    label: Option<String>,
+    poi: Option<String>,
+    scale: u32,
+) -> SendResult<Plan> {
+    let mut place = match (base, coordinates) {
+        (Some(place), _) => place,
+        (None, Some((lat, lng))) => appmsg::Location {
+            lat,
+            lng,
+            scale,
+            label: String::new(),
+            poiname: String::new(),
+            poiid: String::new(),
+        },
+        (None, None) => return Err("请给出 --from-message，或 --lat 与 --lng".into()),
+    };
+    if let Some(label) = label {
+        place.label = label;
+    }
+    if let Some(poi) = poi {
+        place.poiname = poi;
+    }
+    place.validate()?;
+    let detail = if place.poiname.trim().is_empty() {
+        place.label.clone()
+    } else {
+        place.poiname.clone()
+    };
+    Ok(Plan::new("location", "postLocation", to)
+        .field("content", appmsg::location_xml(&place))
+        .detail(detail))
+}
+
+async fn jielong_send(
+    client: &GeweSkillClient,
+    hint: Hint,
+    to: &str,
+    topic: Option<String>,
+    from_message: Option<String>,
+    entries: &[String],
+) -> SendResult<(Target, Plan)> {
+    let to = resolve_target(
+        client,
+        to,
+        if hint == Hint::Any { Hint::Group } else { hint },
+        "群",
+    )
+    .await?;
+    if !to.is_group() {
+        return Err("接龙只能发到群里".into());
+    }
+    let me = Gewe::from_env()?.self_profile().await?;
+    let now = chrono::Utc::now().timestamp();
+    let (solitaire, added) = match (topic, from_message) {
+        (_, Some(key)) => {
+            let message = stored_message(client, &key).await?;
+            if message.conversation_id.as_deref() != Some(to.wxid.as_str()) {
+                return Err("这条接龙不在目标群里".into());
+            }
+            let [entry] = entries else {
+                return Err("加入接龙时只写一条自己的内容".into());
+            };
+            let mut solitaire = message_xml(&message)
+                .as_deref()
+                .and_then(appmsg::parse_solitaire)
+                .ok_or("这条消息不是可识别的接龙")?;
+            solitaire.push(&me.wxid, entry, now)?;
+            (solitaire, 1)
+        }
+        (Some(topic), None) => {
+            if topic.trim().is_empty() {
+                return Err("--topic 不能为空".into());
+            }
+            let millis = chrono::Utc::now().timestamp_millis();
+            let sid = format!("{millis}_{:04}", millis.rem_euclid(10_000));
+            let mut solitaire = appmsg::Solitaire::new(&me.wxid, &topic, &sid);
+            for entry in entries {
+                solitaire.push(&me.wxid, entry, now)?;
+            }
+            (solitaire, entries.len())
+        }
+        (None, None) => return Err("请给出 --topic 或 --from-message".into()),
+    };
+    let total = solitaire.len();
+    let plan = Plan::new("jielong", "postAppMsg", &to)
+        .field("appmsg", solitaire.appmsg())
+        .with_extra("entries", total)
+        .with_extra("added", added)
+        .detail(format!("共 {total} 条"));
     Ok((to, plan))
 }
 
@@ -971,6 +1838,12 @@ fn label(kind: &str) -> &'static str {
         "link" => "链接",
         "card" => "名片",
         "miniapp" => "小程序",
+        "quote" => "引用",
+        "record" => "聊天记录",
+        "music" => "音乐",
+        "finder" => "视频号",
+        "location" => "位置",
+        "jielong" => "接龙",
         "appmsg" => "appmsg",
         "forward" => "转发",
         "revoke" => "撤回",
@@ -1304,68 +2177,143 @@ struct ForwardSpec {
     fields: Map<String, Value>,
     cover: Option<String>,
     needs_cover: bool,
+    /// The stored appmsg node, sent through postAppMsg when a mini program has no cover URL; the
+    /// node keeps its own CDN cover.
+    node: Option<String>,
 }
 
-/// Map a stored message to the GeWe forward call that reuses its CDN copy.
+impl ForwardSpec {
+    fn new(source: &'static str, api: &'static str, fields: &[(&str, Value)]) -> Self {
+        Self {
+            source,
+            api,
+            fields: fields
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+            cover: None,
+            needs_cover: false,
+            node: None,
+        }
+    }
+
+    /// Resend the stored `<appmsg>` node as it is.
+    fn node(source: &'static str, xml: &str) -> SendResult<Self> {
+        let node = appmsg::appmsg_node(xml).ok_or("这条消息没有 appmsg 节点")?;
+        Ok(Self::new(
+            source,
+            "postAppMsg",
+            &[("appmsg", Value::String(node.to_string()))],
+        ))
+    }
+}
+
+fn miniapp_forward(xml: String) -> ForwardSpec {
+    let mut spec = ForwardSpec::new("miniapp", "forwardMiniApp", &[]);
+    spec.cover = miniapp_cover(&xml);
+    spec.needs_cover = true;
+    spec.node = appmsg::appmsg_node(&xml).map(str::to_string);
+    spec.fields.insert("xml".to_string(), Value::String(xml));
+    spec
+}
+
+/// WeChat forwards a quote reply as its plain text, without the quoted block.
+fn quote_forward(xml: &str) -> SendResult<ForwardSpec> {
+    let text = appmsg::tag_text(
+        appmsg::appmsg_node(xml).ok_or("引用消息没有 appmsg 节点")?,
+        "title",
+    )
+    .ok_or("引用消息没有回复文字")?;
+    Ok(ForwardSpec::new(
+        "quote",
+        "postText",
+        &[("content", Value::String(text))],
+    ))
+}
+
+/// Map a stored message to the GeWe call that resends it without uploading anything again.
 fn forward_spec(message: &NormalizedMessage) -> SendResult<ForwardSpec> {
     let xml = || {
         message_xml(message).ok_or_else(|| format!("消息 {} 没有可转发的 XML", message.message_key))
     };
-    let mut fields = Map::new();
-    let (source, api) = match &message.kind {
-        NormalizedKind::Image => ("image", "forwardImage"),
-        NormalizedKind::File => ("file", "forwardFile"),
-        NormalizedKind::Video => ("video", "forwardVideo"),
-        NormalizedKind::Link => ("link", "forwardUrl"),
-        NormalizedKind::MiniProgram => ("miniapp", "forwardMiniApp"),
+    let cdn =
+        |source, api, xml: String| ForwardSpec::new(source, api, &[("xml", Value::String(xml))]);
+    match &message.kind {
         NormalizedKind::Text => {
             let text = message_text(message).ok_or("这条文字消息没有内容")?;
-            fields.insert("content".to_string(), Value::String(text));
-            return Ok(ForwardSpec {
-                source: "text",
-                api: "postText",
-                fields,
-                cover: None,
-                needs_cover: false,
-            });
+            Ok(ForwardSpec::new(
+                "text",
+                "postText",
+                &[("content", Value::String(text))],
+            ))
         }
         NormalizedKind::Emoji => {
             let (md5, size) = parse_emoji(&xml()?).ok_or("这条表情消息里没有 md5 与大小")?;
-            fields.insert("emojiMd5".to_string(), Value::String(md5));
-            fields.insert("emojiSize".to_string(), Value::from(size));
-            return Ok(ForwardSpec {
-                source: "emoji",
-                api: "postEmoji",
-                fields,
-                cover: None,
-                needs_cover: false,
-            });
+            Ok(ForwardSpec::new(
+                "emoji",
+                "postEmoji",
+                &[
+                    ("emojiMd5", Value::String(md5)),
+                    ("emojiSize", Value::from(size)),
+                ],
+            ))
         }
-        NormalizedKind::FileNotice => {
-            return Err("这是文件上传通知，文件本体还没到，无法转发".into());
+        NormalizedKind::Image => Ok(cdn("image", "forwardImage", xml()?)),
+        NormalizedKind::File => Ok(cdn("file", "forwardFile", xml()?)),
+        NormalizedKind::Video => Ok(cdn("video", "forwardVideo", xml()?)),
+        NormalizedKind::Link => Ok(cdn("link", "forwardUrl", xml()?)),
+        NormalizedKind::MiniProgram => Ok(miniapp_forward(xml()?)),
+        NormalizedKind::Location => {
+            let place = appmsg::parse_location(&xml()?).ok_or("这条消息里没有位置")?;
+            Ok(ForwardSpec::new(
+                "location",
+                "postLocation",
+                &[("content", Value::String(appmsg::location_xml(&place)))],
+            ))
         }
-        kind => {
-            return Err(format!(
-                "暂不支持转发这类消息（{kind:?}）；appmsg 可用 send appmsg 发送原始节点"
-            )
-            .into());
+        NormalizedKind::ContactCard => {
+            let (username, nickname) =
+                appmsg::parse_card(&xml()?).ok_or("这条名片消息里没有 username")?;
+            Ok(ForwardSpec::new(
+                "card",
+                "postNameCard",
+                &[
+                    ("nameCardWxid", Value::String(username)),
+                    ("nickName", Value::String(nickname)),
+                ],
+            ))
         }
-    };
-    let xml = xml()?;
-    let needs_cover = source == "miniapp";
-    let cover = if needs_cover {
-        miniapp_cover(&xml)
-    } else {
-        None
-    };
-    fields.insert("xml".to_string(), Value::String(xml));
-    Ok(ForwardSpec {
-        source,
-        api,
-        fields,
-        cover,
-        needs_cover,
-    })
+        NormalizedKind::ChatRecord => ForwardSpec::node("record", &xml()?),
+        NormalizedKind::Quote => quote_forward(&xml()?),
+        NormalizedKind::AppMsg => appmsg_forward(xml()?),
+        NormalizedKind::FileNotice => Err("这是文件上传通知，文件本体还没到，无法转发".into()),
+        kind => Err(format!("暂不支持转发这类消息（{kind:?}）").into()),
+    }
+}
+
+/// Kind `AppMsg` is decided by its own `<type>`: quotes and mini programs whose nested `<type>`
+/// came first also land here.
+fn appmsg_forward(xml: String) -> SendResult<ForwardSpec> {
+    let own = appmsg::appmsg_type(&xml).ok_or("这条 appmsg 没有类型")?;
+    let cdn =
+        |source, api, xml: String| ForwardSpec::new(source, api, &[("xml", Value::String(xml))]);
+    match own {
+        57 => quote_forward(&xml),
+        33 | 36 => Ok(miniapp_forward(xml)),
+        5 => Ok(cdn("link", "forwardUrl", xml)),
+        6 if xml.contains("<cdnattachurl>") => Ok(cdn("file", "forwardFile", xml)),
+        6 | 74 => Err("这是文件上传通知，文件本体还没到，无法转发".into()),
+        19 => ForwardSpec::node("record", &xml),
+        3 | 76 | 92 => ForwardSpec::node("music", &xml),
+        51 | 63 => ForwardSpec::node("finder", &xml),
+        53 => ForwardSpec::node("jielong", &xml),
+        1 | 4 | 24 => ForwardSpec::node("appmsg", &xml),
+        2000 | 2001 | 124 => Err("转账、红包和礼物涉及资金，不转发".into()),
+        other => Err(format!(
+            "appmsg 类型 {other} 还没验证过，不转发；确需发送可用 send appmsg 原样发送"
+        )
+        .into()),
+    }
 }
 
 fn decode_xml_entities(text: &str) -> String {
@@ -1835,9 +2783,45 @@ impl Gewe {
         })
     }
 
-    async fn post(&self, api: &str, mut body: Map<String, Value>) -> SendResult<Value> {
+    async fn post(&self, api: &str, body: Map<String, Value>) -> SendResult<Value> {
+        self.post_path(&format!("{API_PREFIX}{api}"), body).await
+    }
+
+    /// Our own wxid, nickname and avatar (`personal/getProfile`, read only).
+    async fn self_profile(&self) -> SendResult<Profile> {
+        let data = self
+            .post_path("/gewe/v2/api/personal/getProfile", Map::new())
+            .await?;
+        let wxid = nonempty(data["wxid"].as_str()).ok_or("GeWe 没有返回本号 wxid")?;
+        Ok(Profile {
+            name: nonempty(data["nickName"].as_str()).unwrap_or_else(|| wxid.clone()),
+            head: nonempty(data["smallHeadImgUrl"].as_str()),
+            wxid,
+        })
+    }
+
+    /// WeChat nickname and avatar of one contact (`contacts/getBriefInfo`, read only); the
+    /// remark field is ignored on purpose.
+    async fn brief_info(&self, wxid: &str) -> Option<Brief> {
+        let mut body = Map::new();
+        body.insert("wxids".to_string(), json!([wxid]));
+        let data = self
+            .post_path("/gewe/v2/api/contacts/getBriefInfo", body)
+            .await
+            .ok()?;
+        let item = data
+            .as_array()?
+            .iter()
+            .find(|item| item["userName"].as_str() == Some(wxid))?;
+        Some(Brief {
+            name: nonempty(item["nickName"].as_str()),
+            head: nonempty(item["smallHeadImgUrl"].as_str()),
+        })
+    }
+
+    async fn post_path(&self, path: &str, mut body: Map<String, Value>) -> SendResult<Value> {
         body.insert("appId".to_string(), Value::String(self.app_id.clone()));
-        let url = format!("{}{API_PREFIX}{api}", self.base_url.trim_end_matches('/'));
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let response = self
             .http
             .post(url)
@@ -1867,6 +2851,48 @@ impl Gewe {
         }
         Ok(value.get("data").cloned().unwrap_or(Value::Null))
     }
+}
+
+struct Profile {
+    wxid: String,
+    name: String,
+    #[allow(dead_code)]
+    head: Option<String>,
+}
+
+struct Brief {
+    name: Option<String>,
+    head: Option<String>,
+}
+
+/// Exact newMsgId of a stored message from the edge (`GET /admin/message-ids`). The edge parses
+/// callbacks with `JSON.parse`, so memory keeps `NewMsgId` rounded to a double; the raw callback
+/// text there still has every digit for 30 days. `None` when the edge cannot answer.
+async fn exact_new_msg_id(message_key: &str) -> Option<String> {
+    let token = env_first(&["GEWE_SKILL_EDGE_ADMIN_TOKEN"])?;
+    let edge = env_first(&["GEWE_SKILL_EDGE_URL"])
+        .unwrap_or_else(|| "https://gewe-agent.wangnov-ai.com".to_string());
+    let url = edge_admin_url(
+        &edge,
+        "/admin/message-ids",
+        vec![("message_key", Some(message_key.to_string()))],
+    )
+    .ok()?;
+    let response = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value: Value = response.json().await.ok()?;
+    value["new_msg_id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string)
 }
 
 /// Edge outbox staging (`PUT /admin/outbox`), remembering keys for cleanup.
@@ -2510,5 +3536,318 @@ mod tests {
         assert!(tail.ends_with("error: bad input"));
         assert!(tail.chars().count() <= 241);
         assert_eq!(stderr_tail(b"line one\nline two\n"), "line one line two");
+    }
+
+    // Fixtures below are made up; they only mirror the shape of real WeChat XML.
+    const QUOTE_FIRST_NESTED: &str = "<msg><appmsg><title>收到</title><refermsg><type>1</type><svrid>1</svrid><content>原文</content></refermsg><type>57</type></appmsg></msg>";
+
+    #[test]
+    fn forward_covers_records_music_finder_location_cards_and_quotes() {
+        let node = |xml: &str| appmsg::appmsg_node(xml).unwrap().to_string();
+        let record = "<msg><appmsg><title>测试的聊天记录</title><type>19</type><recorditem><![CDATA[<recordinfo/>]]></recorditem></appmsg></msg>";
+        let spec = forward_spec(&message(NormalizedKind::ChatRecord, Some(record), None)).unwrap();
+        assert_eq!((spec.source, spec.api), ("record", "postAppMsg"));
+        assert_eq!(spec.fields["appmsg"], node(record));
+
+        let quote = forward_spec(&message(
+            NormalizedKind::AppMsg,
+            Some(QUOTE_FIRST_NESTED),
+            None,
+        ))
+        .unwrap();
+        assert_eq!((quote.source, quote.api), ("quote", "postText"));
+        assert_eq!(quote.fields["content"], "收到");
+        let quote = forward_spec(&message(
+            NormalizedKind::Quote,
+            Some(QUOTE_FIRST_NESTED),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(quote.fields["content"], "收到");
+
+        for (own, source) in [
+            (3, "music"),
+            (76, "music"),
+            (51, "finder"),
+            (53, "jielong"),
+            (4, "appmsg"),
+        ] {
+            let xml = format!("<msg><appmsg><title>t</title><type>{own}</type></appmsg></msg>");
+            let spec = forward_spec(&message(NormalizedKind::AppMsg, Some(&xml), None)).unwrap();
+            assert_eq!((spec.source, spec.api), (source, "postAppMsg"), "{own}");
+        }
+        for own in [2000, 2001, 124, 87] {
+            let xml = format!("<msg><appmsg><title>t</title><type>{own}</type></appmsg></msg>");
+            assert!(
+                forward_spec(&message(NormalizedKind::AppMsg, Some(&xml), None)).is_err(),
+                "{own}"
+            );
+        }
+
+        let place = "<msg><location x=\"31.2\" y=\"121.4\" scale=\"16\" label=\"示例路 1 号\" poiname=\"示例大厦\" fromusername=\"wxid_test_a\" /></msg>";
+        let spec = forward_spec(&message(NormalizedKind::Location, Some(place), None)).unwrap();
+        assert_eq!((spec.source, spec.api), ("location", "postLocation"));
+        let content = spec.fields["content"].as_str().unwrap();
+        assert!(content.contains("x=\"31.200000\" y=\"121.400000\" scale=\"16\""));
+        assert!(!content.contains("fromusername"));
+
+        let card = "<msg username=\"gh_test_card\" nickname=\"示例公众号\" />";
+        let spec = forward_spec(&message(NormalizedKind::ContactCard, Some(card), None)).unwrap();
+        assert_eq!(spec.api, "postNameCard");
+        assert_eq!(spec.fields["nameCardWxid"], "gh_test_card");
+        assert_eq!(spec.fields["nickName"], "示例公众号");
+
+        // Mini programs whose weappinfo <type> came first are still mini programs; without a cover
+        // URL the stored node is kept as the fallback.
+        let mini = "<msg><appmsg><title>示例</title><weappinfo><type>2</type><appid>wx_test</appid></weappinfo><appattach><cdnthumburl>3057</cdnthumburl></appattach><type>33</type></appmsg></msg>";
+        let spec = forward_spec(&message(NormalizedKind::AppMsg, Some(mini), None)).unwrap();
+        assert_eq!(spec.api, "forwardMiniApp");
+        assert!(spec.needs_cover && spec.cover.is_none());
+        assert_eq!(spec.node.as_deref(), Some(node(mini).as_str()));
+    }
+
+    #[test]
+    fn quote_reference_types_follow_the_stored_kind() {
+        for (kind, raw) in [
+            (NormalizedKind::Text, 1),
+            (NormalizedKind::Image, 3),
+            (NormalizedKind::Voice, 34),
+            (NormalizedKind::Video, 43),
+            (NormalizedKind::Emoji, 47),
+            (NormalizedKind::Location, 48),
+            (NormalizedKind::ContactCard, 42),
+            (NormalizedKind::File, 49),
+            (NormalizedKind::Quote, 49),
+            (NormalizedKind::AppMsg, 49),
+        ] {
+            assert_eq!(refer_type(&message(kind, None, None)).unwrap(), raw);
+        }
+        assert!(refer_type(&message(NormalizedKind::System, None, None)).is_err());
+    }
+
+    #[test]
+    fn record_items_use_native_types_or_a_text_line() {
+        let image = message(NormalizedKind::Image, Some("<msg><img aeskey=\"k\" cdnthumburl=\"t\" cdnmidimgurl=\"m\" length=\"5\" md5=\"d\"/></msg>"), None);
+        assert!(
+            matches!(record_data(&image), RecordData::Image { ref data_url, .. } if data_url == "m")
+        );
+        let bare = message(
+            NormalizedKind::Image,
+            Some("<msg><img aeskey=\"k\"/></msg>"),
+            None,
+        );
+        assert_eq!(record_data(&bare), RecordData::Text("[图片]".to_string()));
+        assert_eq!(
+            record_data(&message(NormalizedKind::Text, None, Some("你好"))),
+            RecordData::Text("你好".to_string())
+        );
+        assert_eq!(
+            record_data(&message(
+                NormalizedKind::AppMsg,
+                Some(QUOTE_FIRST_NESTED),
+                None
+            )),
+            RecordData::Text("收到".to_string())
+        );
+        let mini = message(
+            NormalizedKind::MiniProgram,
+            Some("<msg><appmsg><title>示例小程序</title><type>33</type></appmsg></msg>"),
+            None,
+        );
+        assert_eq!(
+            record_data(&mini),
+            RecordData::Text("[小程序] 示例小程序".to_string())
+        );
+        let place = message(
+            NormalizedKind::Location,
+            Some("<msg><location x=\"1\" y=\"2\" poiname=\"示例大厦\"/></msg>"),
+            None,
+        );
+        assert_eq!(
+            record_data(&place),
+            RecordData::Text("[位置] 示例大厦".to_string())
+        );
+        assert_eq!(
+            record_data(&message(NormalizedKind::Voice, None, None)),
+            RecordData::Text("[语音]".to_string())
+        );
+        assert_eq!(local_time_label(0), "1970-01-01 08:00:00");
+    }
+
+    #[test]
+    fn music_location_finder_and_miniapp_plans() {
+        let to = target("wxid_test_friend", "测试好友");
+        let music = appmsg::Music {
+            title: " 示例歌 ".into(),
+            singer: "示例歌手".into(),
+            url: "https://music.example.test/song?id=1".into(),
+            audio_url: "https://music.example.test/1.mp3".into(),
+            cover: Some("ftp://bad".into()),
+        };
+        assert!(music_plan(&to, &music).is_err());
+        let plan = music_plan(
+            &to,
+            &appmsg::Music {
+                cover: None,
+                ..music
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.api, "postAppMsg");
+        assert_eq!(
+            appmsg::appmsg_type(plan.body["appmsg"].as_str().unwrap()),
+            Some(3)
+        );
+        assert_eq!(plan.detail.as_deref(), Some("示例歌"));
+
+        let plan = location_plan(
+            &to,
+            None,
+            Some((31.0, -121.5)),
+            None,
+            Some("示例点".into()),
+            15,
+        )
+        .unwrap();
+        assert_eq!(plan.api, "postLocation");
+        assert!(plan.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("y=\"-121.500000\""));
+        assert!(location_plan(&to, None, Some((31.0, 121.0)), None, None, 15).is_err());
+        let stored = appmsg::parse_location(
+            "<msg><location x=\"1\" y=\"2\" label=\"旧地址\" poiname=\"旧名\"/></msg>",
+        )
+        .unwrap();
+        let plan = location_plan(&to, Some(stored), None, Some("新地址".into()), None, 15).unwrap();
+        let content = plan.body["content"].as_str().unwrap();
+        assert!(content.contains("label=\"新地址\"") && content.contains("poiname=\"旧名\""));
+
+        let feed = "<finderFeed><objectId>1</objectId><nickname>示例作者</nickname></finderFeed>";
+        let share = format!("<msg><appmsg><title>x</title><type>51</type>{feed}</appmsg></msg>");
+        let plan = finder_plan(&to, &message(NormalizedKind::AppMsg, Some(&share), None)).unwrap();
+        assert_eq!(plan.api, "postAppMsg");
+        assert!(plan.body["appmsg"].as_str().unwrap().contains(feed));
+        assert_eq!(plan.detail.as_deref(), Some("示例作者"));
+        assert!(finder_plan(
+            &to,
+            &message(
+                NormalizedKind::AppMsg,
+                Some("<msg><appmsg><type>5</type></appmsg></msg>"),
+                None
+            )
+        )
+        .is_err());
+
+        let mini_xml = "<msg><appmsg appid=\"\"><title>旧标题</title><type>33</type><sourcedisplayname>示例</sourcedisplayname><weappinfo><pagepath><![CDATA[pages/a]]></pagepath><username>gh_test@app</username><appid>wx_test</appid></weappinfo></appmsg></msg>";
+        let stored = message(NormalizedKind::MiniProgram, Some(mini_xml), None);
+        let fields = |title: Option<&str>, cover: Option<&str>| MiniAppArgs {
+            mini_app_id: None,
+            user_name: None,
+            title: title.map(str::to_string),
+            page_path: None,
+            display_name: None,
+            cover: cover.map(str::to_string),
+        };
+        let plan = miniapp_from_message(&to, &stored, fields(Some("新标题"), None)).unwrap();
+        assert_eq!(plan.api, "postAppMsg");
+        assert!(plan.body["appmsg"]
+            .as_str()
+            .unwrap()
+            .contains("<title>新标题</title>"));
+        let plan = miniapp_from_message(
+            &to,
+            &stored,
+            fields(None, Some("https://example.test/c.jpg")),
+        )
+        .unwrap();
+        assert_eq!(plan.api, "postMiniApp");
+        assert_eq!(plan.body["miniAppId"], "wx_test");
+        assert_eq!(plan.body["pagePath"], "pages/a");
+        assert_eq!(plan.body["title"], "旧标题");
+        assert_eq!(plan.body["coverImgUrl"], "https://example.test/c.jpg");
+        let mut changed = fields(None, None);
+        changed.mini_app_id = Some("wx_other".into());
+        assert!(miniapp_from_message(&to, &stored, changed).is_err());
+    }
+
+    #[test]
+    fn appmsg_subcommands_parse() {
+        let parse = |args: &[&str]| {
+            let mut full = vec!["gewe-skill", "send"];
+            full.extend_from_slice(args);
+            crate::Cli::try_parse_from(full).map(|cli| match cli.command {
+                crate::Command::Send { command, .. } => command,
+                _ => panic!("expected send"),
+            })
+        };
+        let SendCommand::Record { message_keys, .. } = parse(&[
+            "record",
+            "测试群",
+            "--message-keys",
+            "k1,k2",
+            "--message-keys",
+            "k3",
+        ])
+        .unwrap() else {
+            panic!("record");
+        };
+        assert_eq!(message_keys, ["k1", "k2", "k3"]);
+        let SendCommand::Location { lat, lng, .. } = parse(&[
+            "location",
+            "测试好友",
+            "--lat",
+            "-33.86",
+            "--lng",
+            "151.2",
+            "--poi",
+            "示例",
+        ])
+        .unwrap() else {
+            panic!("location");
+        };
+        assert_eq!((lat, lng), (Some(-33.86), Some(151.2)));
+        let SendCommand::Quote { content, .. } =
+            parse(&["quote", "测试群", "--message-key", "k", "好", "的"]).unwrap()
+        else {
+            panic!("quote");
+        };
+        assert_eq!(content, ["好", "的"]);
+        assert!(parse(&["miniapp", "测试好友", "--from-message", "k"]).is_ok());
+        assert!(parse(&["jielong", "测试群", "--topic", "报名", "甲"]).is_ok());
+        for invalid in [
+            vec!["quote", "测试群", "好"],
+            vec!["quote", "测试群", "--new-msg-id", "1", "好"],
+            vec![
+                "quote",
+                "测试群",
+                "--message-key",
+                "k",
+                "--new-msg-id",
+                "1",
+                "--quoted-text",
+                "x",
+                "好",
+            ],
+            vec!["record", "测试群"],
+            vec!["location", "测试好友", "--lat", "1"],
+            vec![
+                "location",
+                "测试好友",
+                "--from-message",
+                "k",
+                "--lat",
+                "1",
+                "--lng",
+                "2",
+            ],
+            vec!["jielong", "测试群", "甲"],
+            vec!["jielong", "测试群", "--topic", "t", "--from-message", "k"],
+            vec!["miniapp", "测试好友", "--title", "t"],
+            vec!["finder", "测试好友"],
+            vec!["music", "测试好友", "--title", "t"],
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid:?}");
+        }
     }
 }

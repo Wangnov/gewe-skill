@@ -16,7 +16,7 @@
 - 通过 CLI/API 查询消息、会话、群事件、身份记忆和附件。
 - 通过 GeWe 只读接口补全联系人、群资料、群成员和群名片索引。
 - 通过 GeWe 只读列表接口抓取好友朋友圈，入库后导出本地 AI 分析包；若置顶/个人页内容未出现在 GeWe `snsList` 中，会显式报告数据源限制。
-- 通过 `gewe-skill send` 发送文字、文件、图片、语音、视频、表情、链接、名片、小程序和 appmsg，转发已存消息并撤回；只在用户明确授权收件人和内容时使用。媒体经 edge 临时外发目录交给 GeWe，发完即删。
+- 通过 `gewe-skill send` 发送文字、文件、图片、语音、视频、表情、链接、名片、小程序、引用回复、聊天记录、音乐、视频号、定位、接龙和 appmsg，转发已存消息并撤回（appmsg 类型图鉴见 `docs/appmsg.md`）；只在用户明确授权收件人和内容时使用。媒体经 edge 临时外发目录交给 GeWe，发完即删。
 - 其他微信写入或变更类 API（联系人、群管理、发朋友圈等）仍不开放。
 
 ## 项目组成
@@ -119,6 +119,7 @@ gewe-skill --json attachments download --sha256 '<sha256>' --output /tmp/gewe-at
 gewe send text '<联系人或群名>' '<内容>' --dry-run
 gewe send file '<联系人或群名>' ./文件.pdf
 gewe send forward '<联系人或群名>' --message-key '<message_key>'
+gewe send quote '<联系人或群名>' --message-key '<message_key>' '<回复>'
 gewe send revoke --last
 ```
 

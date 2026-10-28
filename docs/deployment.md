@@ -36,6 +36,10 @@ MIME 回填单独使用 --mime-dry-run / --mime-apply；apply 前先 dry-run，�
 
 edge 未上线时，需要暂存本机媒体的发送会报“edge 还没有 /admin/outbox”；文字、表情、名片、转发、撤回以及只给 URL 的图片、链接、小程序不依赖 edge。本机 `~/.local/bin/gewe` 需重新安装 `scripts/gewe.sh` 才能把本机文件经 stdin 上传。
 
+## 2026-10-28 引用、聊天记录等发送
+
+edge 新增只读的 `GET /admin/message-ids`（管理 token），给引用和聊天记录提供精确 NewMsgId，无需新 secret 或迁移；按上节命令重新部署 edge，再 `--deploy` 服务端 CLI。edge 未更新时这些子命令照常发送，只是 svrid 用记忆层的取整值（回执 `svrid_exact=false`）。本机包装命令识别了新的带值参数，需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.

@@ -7,6 +7,7 @@ mod chatroom_events;
 mod data_health;
 mod message_output;
 use crate::data_health::maintenance_data_health_report;
+mod appmsg;
 mod send;
 mod voice_maintenance;
 

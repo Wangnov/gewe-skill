@@ -134,11 +134,20 @@ sns export 默认刷新再导出，no-refresh 只导出已存记录；`-o -` 为
 | link | postLink | `--url --title [--desc] --thumb` |
 | card | postNameCard | 名片对象为 wxid 或好友名；nickName 默认取对方微信昵称（不用备注），可 `--nickname` |
 | miniapp | postMiniApp | `--mini-app-id --user-name --title --page-path --display-name --cover` |
+| miniapp `--from-message` | postAppMsg 或 postMiniApp | 只改 `--title`、`--page-path` 时发原节点（沿用 CDN 封面）；改 ID、归属、名称或给 `--cover` 时走 postMiniApp |
+| quote | postAppMsg（57） | `--message-key`（须同一会话）或 `--new-msg-id --quoted-text`；svrid 取 edge 精确值，回执带 `svrid_exact`、`quoted_type`、`text_len` |
+| record | postAppMsg（19） | `--message-keys` 逗号分隔或重复，最多 100 条，`--title`；回执 `items` |
+| music | postAppMsg（3） | `--title --url [--singer --audio-url --cover]`，链接都须 http(s) |
+| finder | postAppMsg（51） | `--from-message`，已存视频号分享或引用里的视频号 |
+| location | postLocation | `--from-message`，或 `--lat --lng [--label --poi --scale]` |
+| jielong | postAppMsg（53） | 群内；`--topic [条目…]` 新建，`--from-message K 一条` 追加 |
 | appmsg | postAppMsg | appmsg 节点文件或 `-`，原样发送 |
-| forward | forwardImage / forwardFile / forwardVideo / forwardUrl / forwardMiniApp / postText / postEmoji | 按已存消息类型选择，复用原 XML，不重新上传；小程序封面取 XML 的 thumburl/tpthumburl 或 `--cover` |
+| forward | forwardImage / forwardFile / forwardVideo / forwardUrl / forwardMiniApp / postText / postEmoji / postAppMsg / postLocation / postNameCard | 按已存消息自己的 appmsg 类型选择，复用原 XML，不重新上传；聊天记录、音乐、视频号、接龙发原节点，引用只发回复文字，定位与名片重建；小程序无封面链接时发原节点；转账、红包、礼物与未验证类型拒绝 |
 | revoke | revokeMsg | `--last` 或 `--msg-id --new-msg-id --create-time --to` |
 
 收件人：`wxid_*`、`gh_*`、`openim_*`、`*@openim`、`*@chatroom`、`filehelper` 视为 ID；其余调用 /api/identity/resolve。群名精确命中优先，其次精确命中的个人，都没有时要求候选唯一；`--group`、`--dm` 只在群或个人里选。不唯一或找不到时退出码 1，不发送，返回至多 5 个候选。
+
+引用与聊天记录要被引消息的精确 NewMsgId：记忆层的值经 edge `JSON.parse` 取整，CLI 调 edge `GET /admin/message-ids?message_key=` 读 D1 回调原文中的精确值（保留 30 天），取不到时退回记忆层的值。显示名用群名片、微信昵称，记忆层缺失时调 GeWe getBriefInfo；本号信息用 getProfile。这些只读调用在 `--dry-run` 时也会执行。类型细节见 [appmsg.md](appmsg.md)。
 
 媒体暂存：CLI 用 edge 管理 token 调 `PUT /admin/outbox?name=&ttl=600` 拿签名 URL，填入 GeWe 请求，GeWe 返回后不论成败都 `DELETE /admin/outbox?key=`；漏删的对象由 edge 每 10 分钟的 cron 按过期时间清理。接口细节见 `apps/gewe-skill-edge/README.md`。
 

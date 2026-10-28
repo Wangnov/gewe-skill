@@ -96,6 +96,7 @@ if [[ "${args[command_index]:-}" == send ]]; then
       case "$arg" in
         --name|--duration-ms|--format|--at|--url|--title|--desc|--md5|--size|--from-message|--message-key|\
         --mini-app-id|--user-name|--page-path|--display-name|--nickname|--msg-id|--new-msg-id|--create-time|--to|\
+        --message-keys|--quoted-text|--lat|--lng|--label|--poi|--scale|--singer|--audio-url|--topic|\
         --base-url|--read-token|--write-token)
           i=$((i+1)); continue ;;
         -?*) continue ;;
