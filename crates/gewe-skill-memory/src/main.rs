@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{sqlite::SqlitePoolOptions, QueryBuilder, Row, Sqlite, SqlitePool};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
@@ -411,6 +411,8 @@ struct VoiceBackfillConfig {
     provider: Option<String>,
     language: Option<String>,
     force: bool,
+    retry_after: Duration,
+    lookback: Duration,
 }
 
 fn voice_backfill_config() -> VoiceBackfillConfig {
@@ -428,6 +430,13 @@ fn voice_backfill_config() -> VoiceBackfillConfig {
             .filter(|value| !value.is_empty())
             .or_else(auto_voice_transcribe_language),
         force: env_bool("GEWE_SKILL_ASR_BACKGROUND_FORCE", false),
+        retry_after: Duration::from_secs(env_u64(
+            "GEWE_SKILL_ASR_BACKGROUND_RETRY_SECONDS",
+            6 * 3600,
+        )),
+        lookback: Duration::from_secs(
+            env_u64("GEWE_SKILL_ASR_BACKGROUND_LOOKBACK_DAYS", 14).max(1) * 86_400,
+        ),
     }
 }
 
@@ -442,7 +451,18 @@ fn maybe_spawn_voice_backfill_worker(state: SharedState) {
             ticker.tick().await;
             match run_voice_backfill_once(&state, &config).await {
                 Ok(summary) => {
-                    if summary.scanned > 0 || summary.failed > 0 {
+                    if summary.failed > 0 {
+                        let (reasons, sample) = voice_failure_summary(&summary.items);
+                        warn!(
+                            scanned = summary.scanned,
+                            transcribed = summary.transcribed,
+                            skipped = summary.skipped,
+                            failed = summary.failed,
+                            reasons = %reasons,
+                            sample = %sample,
+                            "voice asr background backfill finished"
+                        );
+                    } else if summary.scanned > 0 {
                         info!(
                             scanned = summary.scanned,
                             transcribed = summary.transcribed,
@@ -1921,56 +1941,144 @@ async fn run_voice_warm(
             .await?,
         );
     }
+    Ok(voice_warm_summary(items))
+}
+
+fn voice_item_succeeded(item: &VoiceTranscribeResponse) -> bool {
+    matches!(
+        item.status.as_str(),
+        "completed" | "already_transcribed" | "reused"
+    )
+}
+
+fn voice_warm_summary(items: Vec<VoiceTranscribeResponse>) -> VoiceWarmResponse {
     let transcribed = items
         .iter()
-        .filter(|item| {
-            matches!(
-                item.status.as_str(),
-                "completed" | "already_transcribed" | "reused"
-            )
-        })
+        .filter(|item| voice_item_succeeded(item))
         .count();
     let skipped = items
         .iter()
         .filter(|item| item.status == "missing_attachment")
         .count();
-    let failed = items
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item.status.as_str(),
-                "completed" | "already_transcribed" | "reused" | "missing_attachment"
-            )
-        })
-        .count();
-    Ok(VoiceWarmResponse {
+    let failed = items.len() - transcribed - skipped;
+    VoiceWarmResponse {
         ok: failed == 0,
         scanned: items.len(),
         transcribed,
         skipped,
         failed,
         items,
-    })
+    }
+}
+
+// 后台回补只挑回看窗口内还没转成的语音，最新的优先：没有转写记录的，或失败已过重试间隔、且不是永久失败的。
+// 永久失败（音频解码失败、上游拒收）要手动 transcribe --force 才再试，与 voice_failure_kind 的 asr_rejected 对应。
+async fn voice_backfill_candidates(
+    db: &SqlitePool,
+    config: &VoiceBackfillConfig,
+) -> Result<Vec<String>, ApiError> {
+    let now = Utc::now();
+    let since = now - chrono::Duration::from_std(config.lookback).unwrap_or_default();
+    let retry_before = now - chrono::Duration::from_std(config.retry_after).unwrap_or_default();
+    let rows = sqlx::query(
+        r"
+        SELECT m.message_key
+        FROM messages m
+        LEFT JOIN voice_transcripts vt ON vt.message_key = m.message_key
+        WHERE julianday(m.received_at) >= julianday(?)
+          AND lower(m.kind) = 'voice'
+          AND EXISTS (
+            SELECT 1 FROM attachments a
+            WHERE a.message_key = m.message_key AND lower(a.kind) = 'voice'
+          )
+          AND (
+            vt.message_key IS NULL
+            OR (
+              vt.status = 'failed'
+              AND julianday(vt.updated_at) < julianday(?)
+              AND NOT (
+                COALESCE(vt.error, '') LIKE 'asr_http_4%'
+                AND vt.error NOT LIKE 'asr_http_401%'
+                AND vt.error NOT LIKE 'asr_http_408%'
+                AND vt.error NOT LIKE 'asr_http_429%'
+              )
+            )
+          )
+        ORDER BY julianday(m.received_at) DESC, m.id DESC
+        LIMIT ?
+        ",
+    )
+    .bind(since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    .bind(retry_before.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    .bind(config.limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(|row| row.get("message_key")).collect())
 }
 
 async fn run_voice_backfill_once(
     state: &SharedState,
     config: &VoiceBackfillConfig,
 ) -> Result<VoiceWarmResponse, ApiError> {
-    run_voice_warm(
-        state,
-        VoiceWarmRequest {
-            conversation_id: None,
-            sender_wxid: None,
-            after: None,
-            before: None,
-            limit: Some(config.limit),
-            provider: config.provider.clone(),
-            language: config.language.clone(),
-            force: Some(config.force),
-        },
-    )
-    .await
+    let mut items = Vec::new();
+    for message_key in voice_backfill_candidates(&state.db, config).await? {
+        let item = transcribe_voice_impl(
+            state,
+            VoiceTranscribeRequest {
+                message_key,
+                provider: config.provider.clone(),
+                language: config.language.clone(),
+                force: Some(config.force),
+            },
+        )
+        .await?;
+        let auth_failed = item.error.as_deref().map(voice_failure_kind) == Some("asr_auth");
+        items.push(item);
+        // 上游登录失效时后面每条都会同样失败，这一轮停下，等下一轮再试。
+        if auth_failed {
+            break;
+        }
+    }
+    Ok(voice_warm_summary(items))
+}
+
+fn voice_failure_kind(error: &str) -> &'static str {
+    if error.contains("token_expired")
+        || error.contains("authentication token")
+        || error.starts_with("asr_http_401")
+    {
+        "asr_auth"
+    } else if error.starts_with("asr_http_408") || error.starts_with("asr_http_429") {
+        "asr_busy"
+    } else if error.starts_with("asr_http_4") {
+        "asr_rejected"
+    } else if error.starts_with("asr_http_5") {
+        "asr_upstream"
+    } else {
+        "other"
+    }
+}
+
+/// 失败按类别计数（如 `asr_auth=1 asr_rejected=2`），并取第一条原文前 300 字作样例。
+fn voice_failure_summary(items: &[VoiceTranscribeResponse]) -> (String, String) {
+    let mut kinds = BTreeMap::new();
+    let mut sample = String::new();
+    for item in items
+        .iter()
+        .filter(|item| !voice_item_succeeded(item) && item.status != "missing_attachment")
+    {
+        let error = item.error.as_deref().unwrap_or(item.status.as_str());
+        *kinds.entry(voice_failure_kind(error)).or_insert(0usize) += 1;
+        if sample.is_empty() {
+            sample = error.chars().take(300).collect();
+        }
+    }
+    let reasons = kinds
+        .iter()
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (reasons, sample)
 }
 
 async fn list_voice_impl(
@@ -5077,6 +5185,31 @@ mod tests {
         let xml = "<mediaList><media><type>2</type></media><media attr=\"x\" /></mediaList>";
         assert_eq!(count_xml_element_starts(xml, "media"), 2);
         assert_eq!(extract_sns_media_types(xml), vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn voice_failures_are_grouped_by_kind_with_a_sample() {
+        let item = |status: &str, error: Option<&str>| VoiceTranscribeResponse {
+            ok: false,
+            message_key: "k".to_string(),
+            status: status.to_string(),
+            transcript: None,
+            error: error.map(ToString::to_string),
+        };
+        let expired = r#"asr_http_502:{"error":{"message":"upstream transcribe failed: HTTP 401: token_expired"}}"#;
+        let items = vec![
+            item("asr_failed", Some(expired)),
+            item("asr_failed", Some("asr_http_400:rust-silk decode failed")),
+            item("asr_failed", Some("asr_http_429:slow down")),
+            item("missing_attachment", Some("attachment_file_missing")),
+            item("completed", None),
+        ];
+        let (reasons, sample) = voice_failure_summary(&items);
+        assert_eq!(reasons, "asr_auth=1 asr_busy=1 asr_rejected=1");
+        assert_eq!(sample, expired);
+        assert_eq!(voice_failure_kind("asr_http_401:bad key"), "asr_auth");
+        assert_eq!(voice_failure_kind("asr_http_503:down"), "asr_upstream");
+        assert_eq!(voice_failure_kind("error sending request"), "other");
     }
 
     #[test]

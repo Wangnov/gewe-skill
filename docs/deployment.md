@@ -57,6 +57,17 @@ gewe-skill --json maintenance backfill-exact-msg-ids --apply
 
 手机热点到 OCI 往返 0.3 至 1 秒、丢包约四分之一，一次 SSH 握手 6 到 10 秒，原来 8 秒的连接超时时通时断。本机包装命令改为：连接超时默认 25 秒（`GEWE_SSH_CONNECT_TIMEOUT`）；复用连接，套接字在 `~/.ssh/cm/gewe-%C`，空闲 10 分钟后关闭（`GEWE_SSH_MUX=0` 关闭复用）；连上之前的失败自动重试一次，远端命令开始后的失败不重试，发送不会重复。实测热点下首次约 20 秒，之后每次 3 至 5 秒。服务端不变，只需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
 
+## 2026-10-29 语音转写后台回补
+
+10-24 起 codex-asr 容器里的 Codex 登录副本过期，回补每轮 20 条失败 19 条，日志只有计数，五天后才发现。服务器已加登录自动同步（见 my-server 的 us-oci-sjc-01 changelog）。记忆服务的回补同时改为：
+
+- 只挑回看窗口内还没转成的语音，最新的优先：没有转写记录的，或失败已过重试间隔的。原来每轮扫最新 20 条，已失败的每 5 分钟重打一遍，更早的永远轮不到。
+- 上游拒收（`asr_http_4xx`，如 silk 解码失败）算永久失败，不再自动重试，要手动 `voice transcribe --force`；401、408、429 仍按暂时失败重试。
+- 一条失败是上游登录失效时，这一轮停下，不再逐条打过去。
+- 有失败时按 warn 记录，带 `reasons`（如 `asr_auth=1 asr_rejected=2`）和第一条原文前 300 字的 `sample`。
+
+新增环境变量：`GEWE_SKILL_ASR_BACKGROUND_RETRY_SECONDS`（默认 21600）、`GEWE_SKILL_ASR_BACKGROUND_LOOKBACK_DAYS`（默认 14）。不改表结构，无需迁移；部署即替换 `gewe-skill-memory` 并重启服务。按 10-29 生产数据估算，上线后首轮候选 40 条，两轮补完。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.

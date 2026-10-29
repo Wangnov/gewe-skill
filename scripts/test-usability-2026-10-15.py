@@ -599,6 +599,157 @@ class LocalMemory(unittest.TestCase):
             server.shutdown(); server.server_close(); thread.join()
 
 
+class FakeAsr(BaseHTTPRequestHandler):
+    mode = "expired"
+    requests = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        FakeAsr.requests.append(body)
+        if FakeAsr.mode == "expired":
+            payload, status = {"error": {"message": "upstream transcribe failed: HTTP 401: token_expired"}}, 502
+        else:
+            payload, status = {"text": "测试转写"}, 200
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class VoiceBackfill(unittest.TestCase):
+    """Background ASR picks only voices still missing a transcript, pauses on login failure and waits to retry."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="gewe-voice-backfill-test-")
+        cls.directory = Path(cls.temp.name)
+        cls.db = cls.directory / "memory.sqlite"
+        cls.attachments = cls.directory / "attachments"
+        cls.attachments.mkdir()
+        cls.asr = ThreadingHTTPServer(("127.0.0.1", 0), FakeAsr)
+        threading.Thread(target=cls.asr.serve_forever, daemon=True).start()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cls.url = f"http://127.0.0.1:{port}"
+        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "RUST_LOG": "info", "NO_COLOR": "1",
+               "GEWE_SKILL_DATABASE_URL": f"sqlite:{cls.db}?mode=rwc", "GEWE_SKILL_LISTEN": f"127.0.0.1:{port}",
+               "GEWE_SKILL_ATTACHMENT_DIR": str(cls.attachments),
+               "GEWE_SKILL_READ_TOKEN": "test-read", "GEWE_SKILL_WRITE_TOKEN": "test-write",
+               "GEWE_SKILL_AUTO_TRANSCRIBE_VOICE": "false", "GEWE_SKILL_ASR_BACKGROUND_ENABLED": "true",
+               "GEWE_SKILL_ASR_BACKGROUND_INTERVAL_SECONDS": "1", "GEWE_SKILL_ASR_BACKGROUND_PROVIDER": "codex-asr",
+               "GEWE_SKILL_ASR_BACKGROUND_LANGUAGE": "zh",
+               "GEWE_SKILL_CODEX_ASR_URL": f"http://127.0.0.1:{cls.asr.server_address[1]}"}
+        cls.logs = tempfile.NamedTemporaryFile(prefix="gewe-voice-backfill-log-")
+        cls.process = subprocess.Popen([str(MEMORY)], env=env, stdout=cls.logs, stderr=cls.logs)
+        for _ in range(100):
+            try:
+                cls.api("/healthz")
+                break
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(0.05)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("temporary memory service did not become healthy")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.process.terminate()
+        cls.process.wait(timeout=5)
+        cls.asr.shutdown()
+        cls.logs.close()
+        cls.temp.cleanup()
+
+    @classmethod
+    def api(cls, path, body=None):
+        token = "test-write" if path.startswith("/write/") else "test-read"
+        request = urllib.request.Request(cls.url + path, data=None if body is None else json.dumps(body).encode(),
+                                         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    @classmethod
+    def voice(cls, number, minutes_ago):
+        received = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes_ago * 60))
+        body = {"appid": "test-app", "wxid": "wxid_test_account", "newMsgId": str(number), "msgType": 34,
+                "fromUser": "wxid_test_friend", "toUser": "wxid_test_account", "isSelf": False,
+                "content": '<msg><voicemsg voicelength="1000" /></msg>'}
+        key = cls.api("/write/raw-events", {"received_at": received, "body": body})["message_key"]
+        content = f"\x02#!SILK_V3voice-{number}".encode()
+        sha = hashlib.sha256(content).hexdigest()
+        object_key = f"sha256/{sha[:2]}/{sha}"
+        (cls.attachments / object_key).parent.mkdir(parents=True, exist_ok=True)
+        (cls.attachments / object_key).write_bytes(content)
+        cls.api("/write/attachments", {"id": None, "edge_job_id": number, "job_key": f"test-job-{number}", "message_key": key,
+                                       "raw_event_dedupe_key": key, "appid": "test-app", "account_wxid": "wxid_test_account",
+                                       "kind": "voice", "variant": None, "source_url": None, "object_key": object_key,
+                                       "sha256": sha, "size_bytes": len(content), "mime_type": "audio/silk", "created_at": received})
+        return key
+
+    def transcripts(self):
+        with sqlite3.connect(self.db) as db:
+            return dict(db.execute("SELECT message_key, status || ':' || COALESCE(error, '') FROM voice_transcripts"))
+
+    def set_transcript(self, key, status, error, hours_ago):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - hours_ago * 3600))
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO voice_transcripts(message_key,provider,language,status,error,created_at,updated_at) "
+                       "VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_key) DO UPDATE SET status=excluded.status, "
+                       "error=excluded.error, updated_at=excluded.updated_at",
+                       (key, "codex-asr", "zh", status, error, stamp, stamp))
+
+    def wait_for_requests(self, count):
+        for _ in range(100):
+            if len(FakeAsr.requests) >= count:
+                break
+            time.sleep(0.05)
+        time.sleep(2.5)  # two more ticks must not add requests
+        return len(FakeAsr.requests)
+
+    def test_backfill_selection_login_pause_and_retry(self):
+        newest = self.voice(101, 1)
+        transient = self.voice(102, 5)
+        decode_failed = self.voice(103, 10)
+        failed_just_now = self.voice(104, 20)
+        done = self.voice(105, 30)
+        too_old = self.voice(106, 20 * 24 * 60)
+        self.set_transcript(transient, "failed", "asr_http_503:busy", 7)
+        self.set_transcript(decode_failed, "failed", "asr_http_400:rust-silk decode failed", 7)
+        self.set_transcript(failed_just_now, "failed", "asr_http_503:busy", 1)
+        self.set_transcript(done, "completed", None, 7)
+
+        FakeAsr.mode, FakeAsr.requests = "expired", []
+        self.assertEqual(self.wait_for_requests(2), 2)
+        rows = self.transcripts()
+        for key in (newest, transient):
+            self.assertIn("token_expired", rows[key])
+        self.logs.seek(0)
+        runs = [line for line in self.logs.read().decode(errors="replace").splitlines()
+                if "voice asr background backfill finished" in line]
+        self.assertTrue(runs)
+        for line in runs:
+            self.assertIn("scanned=1", line)
+            self.assertIn("asr_auth=1", line)
+            self.assertIn("token_expired", line)
+
+        FakeAsr.mode = "ok"
+        self.set_transcript(newest, "failed", rows[newest].split(":", 1)[1], 7)
+        self.set_transcript(transient, "failed", rows[transient].split(":", 1)[1], 7)
+        self.assertEqual(self.wait_for_requests(4), 4)
+        rows = self.transcripts()
+        self.assertEqual(rows[newest], "completed:")
+        self.assertEqual(rows[transient], "completed:")
+        self.assertEqual(rows[decode_failed], "failed:asr_http_400:rust-silk decode failed")
+        self.assertEqual(rows[failed_just_now], "failed:asr_http_503:busy")
+        self.assertEqual(rows[done], "completed:")
+        self.assertNotIn(too_old, rows)
+
+
 if __name__ == "__main__":
     if not CLI.is_file() or not MEMORY.is_file():
         raise SystemExit("先运行 cargo build --locked -p gewe-skill-cli -p gewe-skill-memory --bins")
