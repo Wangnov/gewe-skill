@@ -147,19 +147,37 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-ssh_args=(-T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -i "$key")
-status=0
+# 手机热点下到 OCI 往返常有 0.3 至 1 秒、握手要 6 到 10 秒：超时放宽，并复用连接（GEWE_SSH_MUX=0 关闭复用）。
+ssh_args=(-T -o BatchMode=yes -o "ConnectTimeout=${GEWE_SSH_CONNECT_TIMEOUT:-25}" -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -i "$key")
+if [[ "${GEWE_SSH_MUX:-1}" != 0 ]]; then
+  control_dir="${GEWE_SSH_CONTROL_DIR:-$HOME/.ssh/cm}"
+  if mkdir -p "$control_dir" 2>/dev/null && chmod 700 "$control_dir" 2>/dev/null; then
+    ssh_args+=(-o ControlMaster=auto -o "ControlPath=$control_dir/gewe-%C" -o ControlPersist=10m)
+  fi
+fi
 if $file_command && [[ -n "$local_output" && "$local_output" != - ]]; then
   # Prefix relative paths so leading hyphens cannot become options to filesystem commands.
   [[ "$local_output" == /* ]] || local_output="./$local_output"
   parent="$(dirname "$local_output")"
   mkdir -p "$parent"
   output_tmp="$(mktemp "$parent/.gewe-output.XXXXXXXX")"
-  ssh "${ssh_args[@]}" "$target" "$remote_command" >"$output_tmp" 2>"$scratch/stderr" || status=$?
-elif [[ -n "$send_input" ]]; then
-  ssh "${ssh_args[@]}" "$target" "$remote_command" <"$send_input" 2>"$scratch/stderr" || status=$?
-else
-  ssh "${ssh_args[@]}" "$target" "$remote_command" 2>"$scratch/stderr" || status=$?
+fi
+run_ssh() {
+  if [[ -n "$output_tmp" ]]; then
+    ssh "${ssh_args[@]}" "$target" "$remote_command" >"$output_tmp" 2>"$scratch/stderr"
+  elif [[ -n "$send_input" ]]; then
+    ssh "${ssh_args[@]}" "$target" "$remote_command" <"$send_input" 2>"$scratch/stderr"
+  else
+    ssh "${ssh_args[@]}" "$target" "$remote_command" 2>"$scratch/stderr"
+  fi
+}
+# 只在连上之前失败时重试一次：远端命令还没开始，发送类命令不会重复发出。
+connect_failure='^ssh: connect to host |^ssh: Could not resolve hostname |during banner exchange|^kex_exchange_identification: '
+status=0
+run_ssh || status=$?
+if ((status == 255)) && grep -Eq "$connect_failure" "$scratch/stderr"; then
+  status=0
+  run_ssh || status=$?
 fi
 
 if ((status == 255)); then

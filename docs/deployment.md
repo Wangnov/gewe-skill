@@ -53,6 +53,10 @@ gewe-skill --json maintenance backfill-exact-msg-ids --apply
 
 本机包装命令识别了 `--app`、`--appid`、`--appname`，需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
 
+## 2026-10-29 手机热点下的连接
+
+手机热点到 OCI 往返 0.3 至 1 秒、丢包约四分之一，一次 SSH 握手 6 到 10 秒，原来 8 秒的连接超时时通时断。本机包装命令改为：连接超时默认 25 秒（`GEWE_SSH_CONNECT_TIMEOUT`）；复用连接，套接字在 `~/.ssh/cm/gewe-%C`，空闲 10 分钟后关闭（`GEWE_SSH_MUX=0` 关闭复用）；连上之前的失败自动重试一次，远端命令开始后的失败不重试，发送不会重复。实测热点下首次约 20 秒，之后每次 3 至 5 秒。服务端不变，只需重新 `install -m 0755 scripts/gewe.sh ~/.local/bin/gewe`。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.

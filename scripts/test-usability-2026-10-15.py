@@ -32,6 +32,13 @@ def executable(path, body):
 def fake_ssh(directory):
     executable(directory / "ssh", """#!/usr/bin/env python3
 import os, subprocess, sys
+calls = os.environ.get('TEST_SSH_CALLS')
+if calls:
+    with open(calls, 'a') as f:
+        f.write('call\\n')
+    if os.environ.get('TEST_SSH_CONNECT_FAIL_ONCE') and sum(1 for _ in open(calls)) == 1:
+        sys.stderr.write('ssh: connect to host test-host port 22: Operation timed out\\n')
+        sys.exit(255)
 if os.environ.get('TEST_SSH_FAIL'):
     sys.stderr.write('raw ssh failure must not be the only explanation\\n')
     sys.exit(255)
@@ -82,6 +89,19 @@ class WrapperArguments(unittest.TestCase):
         self.assertEqual(result.returncode, 255)
         self.assertIn("检查 Tailscale", result.stderr.decode())
         self.assertNotIn("raw ssh failure", result.stderr.decode())
+
+    def test_connect_timeout_is_retried_once_but_other_failures_are_not(self):
+        calls = self.directory / "ssh-calls"
+        self.env.update(TEST_SSH_CALLS=str(calls), TEST_SSH_CONNECT_FAIL_ONCE="1")
+        result = self.run_wrapper(["doctor"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["--json", "doctor"])
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        calls.unlink()
+        self.env.pop("TEST_SSH_CONNECT_FAIL_ONCE")
+        self.env["TEST_SSH_FAIL"] = "1"
+        self.assertEqual(self.run_wrapper(["doctor"]).returncode, 255)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
 
     def test_old_cli_cannot_write_dash_as_a_remote_filename(self):
         destination = self.directory / "existing.jpg"
