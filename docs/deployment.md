@@ -68,6 +68,8 @@ gewe-skill --json maintenance backfill-exact-msg-ids --apply
 
 新增环境变量：`GEWE_SKILL_ASR_BACKGROUND_RETRY_SECONDS`（默认 21600）、`GEWE_SKILL_ASR_BACKGROUND_LOOKBACK_DAYS`（默认 14）。不改表结构，无需迁移；部署即替换 `gewe-skill-memory` 并重启服务。按 10-29 生产数据估算，上线后首轮候选 40 条，两轮补完。
 
+10-29 05:40 UTC 已用 `GEWE_DEPLOY_PREBUILT=1 scripts/deploy-oci-2026-10-15.sh --deploy` 上线（只换了记忆服务，CLI 与 0f5e288 相同），首轮 scanned=20 transcribed=20 failed=0。
+
 ## Edge
 
 `apps/gewe-skill-edge` runs on Cloudflare Workers.
