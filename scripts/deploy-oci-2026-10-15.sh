@@ -81,7 +81,7 @@ if [[ "$mode" == --build-only || "$mode" == --deploy ]]; then
 fi
 
 require_command ssh
-transport=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -i "$key")
+transport=(-o BatchMode=yes -o "ConnectTimeout=${GEWE_SSH_CONNECT_TIMEOUT:-25}" -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -i "$key")
 
 if [[ "$mode" == --mime-dry-run || "$mode" == --mime-apply ]]; then
   quote "$env_file"; remote="set -a; . $REPLY; set +a; "
