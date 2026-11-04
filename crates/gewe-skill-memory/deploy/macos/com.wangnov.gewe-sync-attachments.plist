@@ -12,14 +12,15 @@
 		<string>--timeout</string>
 		<string>600</string>
 		<string>--cursor-guard</string>
-		<string>GEWE_SKILL_ATTACHMENT_CURSOR_FILE</string>
+		<string>GEWE_SKILL_ATTACHMENT_COMPLETED_CURSOR_FILE</string>
 		<string>--</string>
 		<string>__PREFIX__/bin/gewe-skill</string>
 		<string>--json</string>
 		<string>sync</string>
 		<string>attachments</string>
+		<string>--by-completed</string>
 		<string>--limit</string>
-		<string>50</string>
+		<string>500</string>
 	</array>
 	<key>ProcessType</key>
 	<string>Standard</string>

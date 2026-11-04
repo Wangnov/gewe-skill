@@ -10,7 +10,7 @@ TIMEOUT_BIN='/opt/homebrew/bin/gtimeout'
 
 # Gate before loading credentials. Diagnostics contain fixed labels only.
 if ! "$PYTHON" - "$VOLUME" "$DATA_ROOT" <<'PY'
-import os, pathlib, plistlib, subprocess, sys
+import os, pathlib, plistlib, subprocess, sys, time
 try:
     volume, root = sys.argv[1:]
     info = plistlib.loads(subprocess.check_output(
@@ -23,7 +23,7 @@ try:
 except Exception:
     valid = False
 if not valid:
-    print('gewe-run: volume_gate_failed', file=sys.stderr)
+    print(time.strftime('%Y-%m-%dT%H:%M:%S%z') + ' gewe-run: volume_gate_failed', file=sys.stderr)
     sys.exit(75)
 PY
 then
@@ -65,19 +65,47 @@ if [[ -z "$timeout" ]]; then
 fi
 [[ "$timeout" =~ ^[0-9]+$ ]] || exit 64
 guard_list=''
-for guard in "${guards[@]}"; do
+# macOS /bin/bash is 3.2: "${arr[@]}" on an empty array trips set -u, so guard the expansion.
+for guard in ${guards[@]+"${guards[@]}"}; do
   [[ "$guard" =~ ^[A-Z][A-Z0-9_]*$ ]] || exit 64
   guard_list+="$guard "
 done
 
 exec "$PYTHON" - "$timeout" "$TIMEOUT_BIN" "$guard_list" "$@" <<'PY'
-import json, os, pathlib, signal, subprocess, sys, tempfile, urllib.request
+import fcntl, json, os, pathlib, signal, stat, subprocess, sys, tempfile, time, urllib.request
 seconds, timeout_bin, guard_list = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 command = sys.argv[4:]
 service = pathlib.Path(command[0]).name == 'gewe-skill-memory'
 saved = []
 child = None
 interrupted = False
+stop_signal = None
+
+def stamp():
+    return time.strftime('%Y-%m-%dT%H:%M:%S%z')
+
+def log(message, stream=None):
+    print(f'{stamp()} {message}', file=stream or sys.stdout, flush=True)
+
+def cap_log(limit=10 * 1024 * 1024, keep=1024 * 1024):
+    # launchd never rotates StandardOutPath; keep only the tail once a log passes the limit.
+    seen = set()
+    for fd in (1, 2):
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= limit or info.st_ino in seen:
+                continue
+            seen.add(info.st_ino)
+            path = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b'\0')
+            with open(path, 'rb') as stream:
+                stream.seek(-keep, os.SEEK_END)
+                tail = stream.read()
+            os.ftruncate(fd, 0)
+            os.write(fd, f'{stamp()} gewe-run: log_capped\n'.encode() + tail[tail.find(b'\n') + 1:])
+        except OSError:
+            pass
+
+cap_log()
 
 def restore():
     for target, snapshot, existed in saved:
@@ -87,7 +115,7 @@ def restore():
             target.unlink(missing_ok=True)
             snapshot.unlink(missing_ok=True)
     if saved:
-        print('gewe-run: cursor_restored', flush=True)
+        log('gewe-run: cursor_restored')
 
 def kill_group(sig):
     if child is not None:
@@ -97,8 +125,9 @@ def kill_group(sig):
             pass
 
 def stop(signum, frame):
-    global interrupted
+    global interrupted, stop_signal
     interrupted = True
+    stop_signal = signum
     kill_group(signal.SIGTERM)
 
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -110,13 +139,14 @@ try:
         base = os.environ.get('GEWE_SKILL_BASE_URL', '')
         if not token or not base:
             raise RuntimeError('missing_read_auth')
-        request = urllib.request.Request(base.rstrip('/') + '/api/conversations?limit=1',
+        # /api/messages?limit=1 is indexed (ms); /api/conversations aggregates every message (seconds).
+        request = urllib.request.Request(base.rstrip('/') + '/api/messages?limit=1',
                                          headers={'Authorization': 'Bearer ' + token})
         with urllib.request.urlopen(request, timeout=20) as response:
             if response.status != 200:
                 raise RuntimeError('read_probe_failed')
             json.load(response)
-        print('gewe-run: read_probe_ok', flush=True)
+        log('gewe-run: read_probe_ok')
     for name in guard_list.split():
         target = pathlib.Path(os.environ.get(name, ''))
         if not target.is_absolute() or not target.parent.is_dir():
@@ -133,8 +163,14 @@ try:
     argv = ([timeout_bin, '--kill-after=30', str(seconds)] if seconds else []) + command
     # New session isolates the complete task group from launchd and the caller.
     # Raw stderr is discarded; raw stdout is never printed or written to a log.
-    child = subprocess.Popen(argv, start_new_session=True, stderr=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL if service else subprocess.PIPE)
+    # Exception: GEWE_RUN_SERVICE_LOG=1 keeps the memory service's own tracing output
+    # (startup, ASR backfill warnings, slow queries; tracing writes to stdout), which never
+    # carries message bodies.
+    keep_service_log = service and os.environ.get('GEWE_RUN_SERVICE_LOG') == '1'
+    child = subprocess.Popen(argv, start_new_session=True,
+                             stderr=None if keep_service_log else subprocess.DEVNULL,
+                             stdout=None if keep_service_log else
+                             subprocess.DEVNULL if service else subprocess.PIPE)
     try:
         output, _ = child.communicate(timeout=seconds + 35 if seconds else None)
     except subprocess.TimeoutExpired:
@@ -142,6 +178,10 @@ try:
         output, _ = child.communicate()
         interrupted = True
     status = child.returncode
+    if service and stop_signal is not None:
+        # launchd stopping the service (logout, reboot, kickstart -k) is not a failure.
+        log('gewe-run: service_stopped')
+        sys.exit(0)
     result = None
     if not service:
         try:
@@ -172,16 +212,16 @@ try:
                     or k.startswith(('after_', 'next_after_'))
                     or k.endswith(('_scanned', '_written')))
                 and isinstance(v, (int, float, bool))}
-        print(json.dumps(safe, sort_keys=True), flush=True)
+        log(json.dumps(safe, sort_keys=True))
     if failed:
         restore()
-        print('gewe-run: task_failed', flush=True)
+        log('gewe-run: task_failed')
         sys.exit(status if 0 < status < 256 else 1)
-    print('gewe-run: task_completed', flush=True)
+    log('gewe-run: task_completed')
 except Exception:
     kill_group(signal.SIGKILL)
     restore()
-    print('gewe-run: task_setup_or_execution_failed', file=sys.stderr, flush=True)
+    log('gewe-run: task_setup_or_execution_failed', sys.stderr)
     sys.exit(1)
 finally:
     # Also terminate orphan descendants after a parent exits or is timed out.
