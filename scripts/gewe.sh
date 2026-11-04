@@ -10,6 +10,8 @@ key="${GEWE_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 [[ -n "$target" ]] || { printf 'gewe: 未配置 GEWE_SSH_TARGET，请写入 %s 或设环境变量。\n' "$gewe_config" >&2; exit 2; }
 remote_env="${GEWE_REMOTE_ENV:-/opt/gewe-skill-memory/config/gewe-skill-memory.env}"
 remote_cli="${GEWE_REMOTE_CLI:-/usr/local/bin/gewe-skill}"
+# 远端是普通用户自己的部署（如 Mac mini 上的 ~/srv）时设 GEWE_REMOTE_SUDO=0，直接以登录用户执行。
+remote_sudo="${GEWE_REMOTE_SUDO:-1}"
 args=("$@")
 
 # POSIX single-quote encoding, including embedded quotes and newlines. Never eval input.
@@ -135,7 +137,8 @@ fi
 quote "$remote_cli"; remote_script+="exec $REPLY"
 if ! $text_format && ! $json_requested; then remote_script+=' --json'; fi
 for arg in "${args[@]}"; do quote "$arg"; remote_script+=" $REPLY"; done
-quote "$remote_script"; remote_command="sudo -n bash -c $REPLY"
+quote "$remote_script"
+if [[ "$remote_sudo" == 0 ]]; then remote_command="bash -c $REPLY"; else remote_command="sudo -n bash -c $REPLY"; fi
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/gewe.XXXXXXXX")"
 output_tmp=""
