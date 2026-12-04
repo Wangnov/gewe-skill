@@ -59,7 +59,7 @@ class WrapperArguments(unittest.TestCase):
         executable(echo_cli, "#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps(sys.argv[1:], ensure_ascii=False))\n")
         config = self.directory / "test.env"
         config.write_text("# Test-only empty remote configuration\n")
-        self.env = dict(os.environ, PATH=f"{self.directory}:{os.environ['PATH']}",
+        self.env = dict(os.environ, PATH=f"{self.directory}:{os.environ['PATH']}", GEWE_CONFIG="/dev/null",
                         GEWE_REMOTE_ENV=str(config), GEWE_REMOTE_CLI=str(echo_cli), GEWE_SSH_TARGET="test-host", GEWE_SSH_KEY="/dev/null")
 
     def tearDown(self):
@@ -295,7 +295,7 @@ class LocalMemory(unittest.TestCase):
         return result
 
     def wrapper(self, *args, env=None, check=True):
-        wrapper_env = dict(self.env, PATH=f"{self.fake_bin}:{self.env['PATH']}", GEWE_REMOTE_ENV=str(self.config),
+        wrapper_env = dict(self.env, PATH=f"{self.fake_bin}:{self.env['PATH']}", GEWE_CONFIG="/dev/null", GEWE_REMOTE_ENV=str(self.config),
                            GEWE_REMOTE_CLI=str(CLI), GEWE_SSH_TARGET="test-host", GEWE_SSH_KEY="/dev/null")
         wrapper_env.update(env or {})
         result = subprocess.run([str(WRAPPER), *args], env=wrapper_env, capture_output=True, timeout=15)
@@ -355,7 +355,8 @@ class LocalMemory(unittest.TestCase):
         self.assertIn("[引用 被引用的内容] 引用的正文", text)
         self.assertIn("范围内最早 N 条", text)
         self.assertIn("附件缺失 1 条", text)
-        self.assertEqual(text.count("\n"), 9)
+        self.assertIn("全库最新：", text)
+        self.assertEqual(text.count("\n"), 10)
         utc = self.cli("messages", "list", "--q", "边界消息", "--format", "text", "--timezone", "UTC", check=False)
         # q belongs to search; the parser must reject a misplaced query option.
         self.assertNotEqual(utc.returncode, 0)
