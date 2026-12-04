@@ -8,7 +8,8 @@ VERSION="${GEWE_SKILL_VERSION:-v0.1.48}"
 REPO="${GEWE_SKILL_RELEASE_REPO:-Wangnov/gewe-skill}"
 PREFIX="${GEWE_SKILL_INSTALL_DIR:-$HOME/srv/gewe-skill-memory}"
 RADAR_PREFIX="${GEWE_SKILL_RADAR_DIR:-$HOME/srv/wechat-radar}"
-DATA_DIR="${GEWE_SKILL_DATA_DIR:-/Volumes/DATA/gewe.noindex}"
+# 2026-11-04 迁移后数据在 /Volumes/DATA/AppData/gewe.noindex（gewe-run 门禁校验其中的 VOLUME_OK）。
+DATA_DIR="${GEWE_SKILL_DATA_DIR:-/Volumes/DATA/AppData/gewe.noindex}"
 VOLUME="${GEWE_SKILL_VOLUME:-/Volumes/DATA}"
 LOG_DIR="${GEWE_SKILL_LOG_DIR:-$HOME/Library/Logs/gewe-skill}"
 PYTHON="${GEWE_SKILL_PYTHON:-/opt/homebrew/bin/python3}"
@@ -20,7 +21,8 @@ case "${1:-}" in
   *) exit 64 ;;
 esac
 [[ $# -le 1 && "$(uname -s)" == Darwin && "$(uname -m)" == arm64 && "$(id -u)" -ne 0 ]] || exit 64
-[[ -d "$DEPLOY_DIR" && -x "$PYTHON" ]] || exit 69
+# gewe-run 的外置盘门禁用 /usr/bin/pgrep 收尾看门狗；任务硬超时用 Homebrew coreutils 的 gtimeout。
+[[ -d "$DEPLOY_DIR" && -x "$PYTHON" && -x /usr/bin/pgrep && -x /opt/homebrew/bin/gtimeout ]] || exit 69
 for directory in "$PREFIX" "$PREFIX/bin" "$PREFIX/config" "$PREFIX/launchd" "$LOG_DIR"; do
   /usr/bin/install -d -m 0700 "$directory"
 done
@@ -72,6 +74,8 @@ for template in sorted(pathlib.Path(source).glob('*.plist')):
     target.chmod(0o600)
 PY
 /bin/bash -n "$PREFIX/bin/gewe-run"
+# 渲染结果必须带外置盘门禁硬超时，否则一次没人点的 TCC 弹窗就能永久卡住 launchd。
+/usr/bin/grep -q 'gewe-run: volume_gate_timeout' "$PREFIX/bin/gewe-run" || exit 65
 for plist in "$PREFIX/launchd/"*.plist; do /usr/bin/plutil -lint "$plist"; done
 "$PREFIX/bin/gewe-skill" --version
 "$PREFIX/bin/gewe-skill-memory" --version

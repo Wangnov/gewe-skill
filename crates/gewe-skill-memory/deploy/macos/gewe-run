@@ -8,13 +8,29 @@ DATA_ROOT='__DATA_DIR__'
 VOLUME='__VOLUME__'
 TIMEOUT_BIN='/opt/homebrew/bin/gtimeout'
 
+GATE_SECONDS=45
+GATE_KILL_AFTER=10
+
+stamp() { /bin/date '+%Y-%m-%dT%H:%M:%S%z'; }
+
 # Gate before loading credentials. Diagnostics contain fixed labels only.
-if ! "$PYTHON" - "$VOLUME" "$DATA_ROOT" <<'PY'
+#
+# Hard timeout, without gtimeout. macOS TCC treats the first non-platform binary
+# that launchd's job spawns as the "responsible process" for removable-volume access.
+# Today that is Homebrew python3 (granted once by the user); putting gtimeout in front
+# would make gtimeout responsible instead, and a fresh consent prompt nobody answers
+# blocks forever. So the watchdog uses only bash builtins and /bin/sleep, which keeps
+# the process chain exactly bash -> python3.
+#
+# Why a timeout at all: on 2026-12-03 an unanswered TCC prompt for another binary jammed
+# the per-user tccd queue. Every later open() on /Volumes/DATA then blocked in the kernel,
+# this gate never returned, and launchd never scheduled the job again for 32 hours.
+"$PYTHON" - "$VOLUME" "$DATA_ROOT" <<'PY' &
 import os, pathlib, plistlib, subprocess, sys, time
 try:
     volume, root = sys.argv[1:]
     info = plistlib.loads(subprocess.check_output(
-        ['/usr/sbin/diskutil', 'info', '-plist', volume], stderr=subprocess.DEVNULL))
+        ['/usr/sbin/diskutil', 'info', '-plist', volume], stderr=subprocess.DEVNULL, timeout=30))
     data = pathlib.Path(root) / 'gewe-skill-memory/data'
     valid = (os.path.ismount(volume) and info.get('MountPoint') == volume
              and info.get('VolumeUUID') == (pathlib.Path(root) / 'VOLUME_OK').read_text().strip()
@@ -26,7 +42,29 @@ if not valid:
     print(time.strftime('%Y-%m-%dT%H:%M:%S%z') + ' gewe-run: volume_gate_failed', file=sys.stderr)
     sys.exit(75)
 PY
-then
+gate_pid=$!
+(
+  # SIGTERM after GATE_SECONDS, SIGKILL GATE_KILL_AFTER seconds later. A process blocked
+  # in open() on a jammed TCC request still dies on either signal (verified 2026-12-04).
+  /bin/sleep "$GATE_SECONDS"
+  kill -TERM "$gate_pid" 2>/dev/null || exit 0
+  /bin/sleep "$GATE_KILL_AFTER"
+  kill -KILL "$gate_pid" 2>/dev/null || true
+) </dev/null >/dev/null 2>&1 &
+watchdog_pid=$!
+gate_status=0
+# Braces + 2>/dev/null keep bash's "Terminated" job notice (which echoes the gate source) out of the log.
+{ wait "$gate_pid"; } 2>/dev/null || gate_status=$?
+# Stop the watchdog and its pending /bin/sleep so nothing outlives the gate.
+watchdog_children="$(/usr/bin/pgrep -P "$watchdog_pid" 2>/dev/null || true)"
+kill -TERM "$watchdog_pid" 2>/dev/null || true
+[[ -z "$watchdog_children" ]] || kill -TERM $watchdog_children 2>/dev/null || true
+wait "$watchdog_pid" 2>/dev/null || true
+if [[ "$gate_status" -ne 0 ]]; then
+  # 143/137: killed by the watchdog (SIGTERM/SIGKILL). Anything else is the gate's own verdict.
+  if [[ "$gate_status" -eq 143 || "$gate_status" -eq 137 ]]; then
+    echo "$(stamp) gewe-run: volume_gate_timeout" >&2
+  fi
   exit 75
 fi
 
@@ -72,7 +110,7 @@ for guard in ${guards[@]+"${guards[@]}"}; do
 done
 
 exec "$PYTHON" - "$timeout" "$TIMEOUT_BIN" "$guard_list" "$@" <<'PY'
-import fcntl, json, os, pathlib, signal, stat, subprocess, sys, tempfile, time, urllib.request
+import fcntl, json, os, pathlib, signal, stat, subprocess, sys, tempfile, threading, time, urllib.request
 seconds, timeout_bin, guard_list = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 command = sys.argv[4:]
 service = pathlib.Path(command[0]).name == 'gewe-skill-memory'
@@ -133,6 +171,22 @@ def stop(signum, frame):
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, stop)
 
+def arm_deadline(limit, label):
+    # Last line of defence: even if an open() on the volume blocks inside this process
+    # (unanswered TCC prompt), the task ends and launchd keeps scheduling it.
+    def fire():
+        log(f'gewe-run: {label}', sys.stderr)
+        kill_group(signal.SIGKILL)
+        os._exit(1)
+    timer = threading.Timer(limit, fire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+# Tasks: child timeout + kill grace + margin. Service: only setup is bounded.
+deadline = arm_deadline(seconds + 120 if seconds else 120,
+                        'hard_deadline_exceeded' if seconds else 'service_setup_timeout')
+
 try:
     if not service:
         token = os.environ.get('GEWE_SKILL_READ_TOKEN', '')
@@ -171,6 +225,8 @@ try:
                              stderr=None if keep_service_log else subprocess.DEVNULL,
                              stdout=None if keep_service_log else
                              subprocess.DEVNULL if service else subprocess.PIPE)
+    if service:
+        deadline.cancel()
     try:
         output, _ = child.communicate(timeout=seconds + 35 if seconds else None)
     except subprocess.TimeoutExpired:
