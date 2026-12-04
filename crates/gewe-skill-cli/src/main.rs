@@ -163,6 +163,12 @@ enum ConversationsCommand {
     List {
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        /// json (default) or text: aligned newest time, conversation id, name, latest preview.
+        #[arg(long, value_enum, default_value = "json")]
+        format: message_output::MessageFormat,
+        /// IANA time zone for text output; defaults to TZ, else `Asia/Shanghai`.
+        #[arg(long, env = "TZ", default_value = "Asia/Shanghai")]
+        timezone: String,
     },
 }
 
@@ -247,9 +253,11 @@ struct MessageFilterArgs {
     kind: Option<String>,
     #[arg(long, value_enum, default_value = "any")]
     direction: Direction,
-    #[arg(long)]
+    /// Inclusive RFC 3339 lower bound.
+    #[arg(long, visible_alias = "since")]
     after: Option<String>,
-    #[arg(long)]
+    /// Exclusive RFC 3339 upper bound.
+    #[arg(long, visible_alias = "until")]
     before: Option<String>,
     #[arg(long)]
     cursor: Option<String>,
@@ -285,9 +293,11 @@ struct AgentMessageQueryArgs {
     kind: Option<String>,
     #[arg(long, value_enum, default_value = "any")]
     direction: Direction,
-    #[arg(long)]
+    /// Inclusive RFC 3339 lower bound.
+    #[arg(long, visible_alias = "since")]
     after: Option<String>,
-    #[arg(long)]
+    /// Exclusive RFC 3339 upper bound.
+    #[arg(long, visible_alias = "until")]
     before: Option<String>,
     #[arg(long)]
     cursor: Option<String>,
@@ -402,6 +412,15 @@ enum AttachmentsCommand {
         /// Local output file, or - for unadorned binary stdout.
         #[arg(short = 'o', long, default_value = "-")]
         output: PathBuf,
+        /// If memory has no attachment for this message yet, run a targeted
+        /// `sync attachment-repair --message-key` first, then download. Needs the edge admin token.
+        #[arg(long, requires = "message_key", conflicts_with = "sha256")]
+        repair: bool,
+        /// Maximum seconds to wait for the targeted repair (with --repair).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
+        wait_seconds: u64,
+        #[command(flatten)]
+        edge: attachment_io::EdgeRepairArgs,
     },
 }
 
@@ -413,6 +432,27 @@ enum VoiceCommand {
         filters: VoiceFilterArgs,
         #[arg(long)]
         missing_only: bool,
+    },
+    /// Download one voice message's original audio so you can transcribe it locally.
+    /// Default is the untouched original (usually SILK); --format wav|mp3 decodes it with
+    /// rust-silk + ffmpeg. Use -o - to stream bytes to stdout (gewe.sh pulls them back).
+    Download {
+        #[arg(long)]
+        message_key: String,
+        /// Local output file, or - for unadorned binary stdout.
+        #[arg(short = 'o', long, default_value = "-")]
+        output: PathBuf,
+        /// raw keeps the original bytes; wav or mp3 decodes for ordinary audio tools.
+        #[arg(long, visible_alias = "decode", value_enum, default_value = "raw")]
+        format: attachment_io::VoiceAudioFormat,
+        /// If the audio is not synced yet, run a targeted attachment repair first.
+        #[arg(long)]
+        repair: bool,
+        /// Maximum seconds to wait for the targeted repair (with --repair).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
+        wait_seconds: u64,
+        #[command(flatten)]
+        edge: attachment_io::EdgeRepairArgs,
     },
     /// Transcribe one voice message if its audio attachment is available.
     Transcribe {
@@ -612,6 +652,12 @@ enum SyncCommand {
             default_value = "/opt/gewe-skill-memory/data/edge-sync.cursor"
         )]
         cursor_file: PathBuf,
+        /// Keep paging until caught up (a page shorter than --limit, or empty), at most --max-pages.
+        #[arg(long)]
+        drain: bool,
+        /// Page cap for --drain.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_pages: u32,
     },
     /// Pull completed attachments from gewe-skill-edge and store them locally.
     Attachments {
@@ -651,6 +697,12 @@ enum SyncCommand {
             default_value = "/opt/gewe-skill-memory/data/attachments"
         )]
         attachment_dir: PathBuf,
+        /// Keep paging until caught up (a page shorter than --limit, or empty), at most --max-pages.
+        #[arg(long)]
+        drain: bool,
+        /// Page cap for --drain.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_pages: u32,
     },
     /// Inspect the edge attachment download queue.
     AttachmentQueue {
@@ -1089,8 +1141,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Doctor => print_json(doctor(&cli, &client).await?)?,
         Command::Conversations { command } => match command {
-            ConversationsCommand::List { limit } => {
-                print_json(client.conversations(Some(limit)).await?)?
+            ConversationsCommand::List {
+                limit,
+                format,
+                timezone,
+            } => {
+                let page = client.conversations(Some(limit)).await?;
+                if format == message_output::MessageFormat::Text {
+                    print!(
+                        "{}",
+                        message_output::render_conversations(&page.items, &timezone)?
+                    );
+                } else {
+                    print_json(page)?;
+                }
             }
         },
         Command::Identity { command } => match command {
@@ -1241,7 +1305,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Query { command } => match command {
             QueryCommand::Messages { args } => {
                 let output = args.output.clone();
-                let result = agent_query_messages(&client, args).await?;
+                let mut result = agent_query_messages(&client, args).await?;
+                if result["ok"] == true {
+                    result["memory_freshness"] = message_output::memory_freshness(&client).await;
+                }
                 message_output::print_agent(&result, &output)?;
             }
             QueryCommand::ChatroomEvents { args } => {
@@ -1288,8 +1355,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 message_key,
                 index,
                 output,
+                repair,
+                wait_seconds,
+                edge,
             } => {
-                download_selected_attachment(&client, sha256, message_key, index, output).await?;
+                let repair = repair.then(|| edge.with_wait(wait_seconds));
+                download_selected_attachment(&client, sha256, message_key, index, output, repair)
+                    .await?;
             }
         },
         Command::Voice { command } => match command {
@@ -1302,6 +1374,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .voices(&voice_query(filters, Some(missing_only)))
                         .await?,
                 )?;
+            }
+            VoiceCommand::Download {
+                message_key,
+                output,
+                format,
+                repair,
+                wait_seconds,
+                edge,
+            } => {
+                let repair = repair.then(|| edge.with_wait(wait_seconds));
+                attachment_io::download_voice_audio(&client, &message_key, format, output, repair)
+                    .await?;
             }
             VoiceCommand::Transcribe {
                 message_key,
@@ -1387,15 +1471,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 after_raw_event_id,
                 limit,
                 cursor_file,
+                drain,
+                max_pages,
             } => {
-                let result = sync_edge(
-                    &client,
-                    &edge_url,
-                    &admin_token,
-                    after_raw_event_id,
-                    limit,
-                    cursor_file,
-                )
+                let pages = if drain { max_pages } else { 1 };
+                let result = drain_pages(limit, pages, "next_after_raw_event_id", |page| {
+                    // Only the first page honours an explicit start; later pages follow the cursor file.
+                    sync_edge(
+                        &client,
+                        &edge_url,
+                        &admin_token,
+                        after_raw_event_id.filter(|_| page == 1),
+                        limit,
+                        cursor_file.clone(),
+                    )
+                })
                 .await?;
                 print_json(result)?;
             }
@@ -1409,30 +1499,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 completed_after,
                 completed_cursor_file,
                 attachment_dir,
+                drain,
+                max_pages,
             } => {
-                let result = if by_completed {
-                    sync_edge_attachments_by_completed(
-                        &client,
-                        &edge_url,
-                        &admin_token,
-                        completed_after,
-                        limit,
-                        completed_cursor_file,
-                        attachment_dir,
-                    )
-                    .await?
-                } else {
-                    sync_edge_attachments(
-                        &client,
-                        &edge_url,
-                        &admin_token,
-                        after_job_id,
-                        limit,
-                        cursor_file,
-                        attachment_dir,
-                    )
-                    .await?
-                };
+                let pages = if drain { max_pages } else { 1 };
+                let result = drain_pages(limit, pages, "cursor_written", |page| {
+                    let client = &client;
+                    let edge_url = &edge_url;
+                    let admin_token = &admin_token;
+                    let completed_after = completed_after.clone().filter(|_| page == 1);
+                    let after_job_id = after_job_id.filter(|_| page == 1);
+                    let cursor_file = cursor_file.clone();
+                    let completed_cursor_file = completed_cursor_file.clone();
+                    let attachment_dir = attachment_dir.clone();
+                    async move {
+                        if by_completed {
+                            sync_edge_attachments_by_completed(
+                                client,
+                                edge_url,
+                                admin_token,
+                                completed_after,
+                                limit,
+                                completed_cursor_file,
+                                attachment_dir,
+                            )
+                            .await
+                        } else {
+                            sync_edge_attachments(
+                                client,
+                                edge_url,
+                                admin_token,
+                                after_job_id,
+                                limit,
+                                cursor_file,
+                                attachment_dir,
+                            )
+                            .await
+                        }
+                    }
+                })
+                .await?;
                 print_json(result)?;
             }
             SyncCommand::AttachmentQueue {
@@ -3611,7 +3717,7 @@ async fn raw_get(
             pairs.append_pair(key, value);
         }
     }
-    let mut request = reqwest::Client::new().get(url);
+    let mut request = edge_http().get(url);
     if let Some(token) = read_token {
         request = request.bearer_auth(token);
     }
@@ -3699,7 +3805,7 @@ async fn backfill_exact_msg_ids(
     const EDGE_BATCH: usize = 100;
     let since = (chrono::Utc::now() - chrono::Duration::days(days.clamp(1, 365)))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let http = reqwest::Client::new();
+    let http = edge_http();
     let ids_url = format!("{}/admin/message-ids", edge_url.trim_end_matches('/'));
     let mut after_id = 0;
     let (mut scanned, mut candidates, mut found, mut missing) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -3759,6 +3865,127 @@ async fn backfill_exact_msg_ids(
     }))
 }
 
+/// HTTP client for edge and raw memory requests. Every request is bounded: an edge or proxy
+/// connection that goes silent (seen 2026-12-04 through the local proxy) used to hang a sync
+/// forever, because `reqwest::Client::new()` has no timeouts at all.
+fn edge_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        // Idle time between reads; large attachments keep streaming, a stalled one fails.
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Run one sync page, or with `max_pages > 1` keep paging until the edge is caught up.
+/// A single page returns its own result unchanged, so plain `sync edge` stays byte-compatible.
+async fn drain_pages<F, Fut>(
+    limit: u32,
+    max_pages: u32,
+    progress_key: &str,
+    mut page: F,
+) -> Result<Value, Box<dyn std::error::Error>>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Box<dyn std::error::Error>>>,
+{
+    if max_pages <= 1 {
+        return page(1).await;
+    }
+    let mut pages = Vec::new();
+    let mut stopped = "max_pages";
+    for number in 1..=max_pages {
+        let result = page(number).await?;
+        let scanned = result["scanned"].as_u64().unwrap_or(0);
+        let failed = result["failed_count"].as_u64().unwrap_or(0);
+        let stalled = pages
+            .last()
+            .is_some_and(|previous: &Value| previous[progress_key] == result[progress_key]);
+        pages.push(result);
+        if failed > 0 {
+            // Stop at the first failure so the cursor never runs far past it.
+            stopped = "page_failed";
+            break;
+        }
+        if scanned == 0 || scanned < u64::from(limit) {
+            stopped = "caught_up";
+            break;
+        }
+        if stalled {
+            stopped = "no_progress";
+            break;
+        }
+    }
+    Ok(merge_drain_pages(&pages, max_pages, stopped))
+}
+
+/// One summary with every single-page field: counters are summed, lists concatenated, the
+/// starting `after_*` values come from the first page and everything else from the last.
+fn merge_drain_pages(pages: &[Value], max_pages: u32, stopped: &str) -> Value {
+    let mut merged = pages
+        .last()
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let first = pages.first().cloned().unwrap_or_default();
+    if let (Some(merged), Some(first)) = (merged.as_object_mut(), first.as_object()) {
+        for (key, value) in first {
+            if key.starts_with("after_") || key == "completed_after" {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        for key in [
+            "scanned",
+            "written",
+            "failed_count",
+            "skipped_existing",
+            "missing_on_edge",
+            "failed",
+        ] {
+            let values: Vec<&Value> = pages.iter().filter_map(|page| page.get(key)).collect();
+            let Some(sample) = values.first() else {
+                continue;
+            };
+            let combined = if sample.is_array() {
+                Value::Array(
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_array())
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                serde_json::json!(values.iter().filter_map(|v| v.as_u64()).sum::<u64>())
+            };
+            merged.insert(key.to_string(), combined);
+        }
+        merged.insert(
+            "ok".to_string(),
+            Value::Bool(pages.iter().all(|page| page["ok"] == true)),
+        );
+        merged.insert("drain".to_string(), Value::Bool(true));
+        merged.insert("pages".to_string(), serde_json::json!(pages.len()));
+        merged.insert("max_pages".to_string(), serde_json::json!(max_pages));
+        merged.insert("caught_up".to_string(), Value::Bool(stopped == "caught_up"));
+        merged.insert("stopped_reason".to_string(), serde_json::json!(stopped));
+        merged.insert(
+            "page_summaries".to_string(),
+            pages
+                .iter()
+                .map(|page| {
+                    serde_json::json!({
+                        "scanned": page["scanned"],
+                        "written": page["written"],
+                        "failed_count": page["failed_count"],
+                    })
+                })
+                .collect(),
+        );
+    }
+    merged
+}
+
 async fn sync_edge(
     client: &GeweSkillClient,
     edge_url: &str,
@@ -3772,7 +3999,7 @@ async fn sync_edge(
     let edge_url = edge_url.trim_end_matches('/');
     let export_url =
         format!("{edge_url}/admin/export?after_raw_event_id={after_raw_event_id}&limit={limit}");
-    let export: EdgeExportResponse = reqwest::Client::new()
+    let export: EdgeExportResponse = edge_http()
         .get(export_url)
         .bearer_auth(admin_token)
         .send()
@@ -3843,7 +4070,7 @@ async fn sync_chatroom_events(
     let after_system_event_id =
         after_system_event_id.unwrap_or_else(|| read_cursor(&system_cursor_file).unwrap_or(0));
     let edge_url = edge_url.trim_end_matches('/');
-    let http = reqwest::Client::new();
+    let http = edge_http();
 
     let mut snapshot_url = reqwest::Url::parse(&format!("{edge_url}/admin/chatroom-snapshots"))?;
     snapshot_url
@@ -4115,7 +4342,7 @@ async fn sync_edge_attachments(
     let edge_url = edge_url.trim_end_matches('/');
     let manifest_url =
         format!("{edge_url}/admin/attachments?after_job_id={after_job_id}&limit={limit}");
-    let http = reqwest::Client::new();
+    let http = edge_http();
     let manifest: EdgeAttachmentResponse = http
         .get(manifest_url)
         .bearer_auth(admin_token)
@@ -4191,7 +4418,7 @@ async fn sync_edge_attachments_by_completed(
         }),
     };
     let edge_url = edge_url.trim_end_matches('/');
-    let http = reqwest::Client::new();
+    let http = edge_http();
     let manifest: EdgeAttachmentResponse = http
         .get(format!("{edge_url}/admin/attachments"))
         .query(&[
@@ -4422,7 +4649,7 @@ async fn edge_download_jobs(
     after_job_id: Option<i64>,
     limit: u32,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let http = reqwest::Client::new();
+    let http = edge_http();
     edge_admin_get_json(
         &http,
         edge_url,
@@ -4446,7 +4673,7 @@ async fn backfill_edge_download_jobs(
     include_existing: bool,
     limit: u32,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let http = reqwest::Client::new();
+    let http = edge_http();
     edge_admin_post_json(
         &http,
         edge_url,
@@ -4469,7 +4696,7 @@ async fn requeue_edge_download_jobs(
     edge_url: &str,
     admin_token: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let http = reqwest::Client::new();
+    let http = edge_http();
     edge_admin_post_json(
         &http,
         edge_url,
@@ -4487,7 +4714,7 @@ async fn retry_edge_download_jobs(
     asset_type: Option<String>,
     limit: u32,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let http = reqwest::Client::new();
+    let http = edge_http();
     edge_admin_post_json(
         &http,
         edge_url,
@@ -4515,7 +4742,7 @@ async fn repair_edge_attachment_queue(
     cursor_file: PathBuf,
     attachment_dir: PathBuf,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let http = reqwest::Client::new();
+    let http = edge_http();
     let before = edge_admin_get_json(&http, edge_url, admin_token, "/admin/stats", vec![]).await?;
     let queue_limit = backfill_limit.max(sync_limit).max(100);
     let before_queue = edge_download_jobs(
@@ -5610,5 +5837,192 @@ mod tests {
             msg_source: None,
             raw_content: None,
         }
+    }
+
+    #[test]
+    fn drain_merge_sums_counters_and_keeps_first_start() {
+        let pages = vec![
+            serde_json::json!({ "ok": true, "scanned": 200, "written": 199, "failed": [], "failed_count": 0,
+                "after_raw_event_id": 10, "last_raw_event_id": 210, "next_after_raw_event_id": 210 }),
+            serde_json::json!({ "ok": true, "scanned": 7, "written": 7, "failed": [], "failed_count": 0,
+                "after_raw_event_id": 210, "last_raw_event_id": 217, "next_after_raw_event_id": 217 }),
+        ];
+        let merged = merge_drain_pages(&pages, 50, "caught_up");
+        assert_eq!(merged["scanned"], 207);
+        assert_eq!(merged["written"], 206);
+        assert_eq!(merged["failed_count"], 0);
+        assert_eq!(merged["after_raw_event_id"], 10);
+        assert_eq!(merged["next_after_raw_event_id"], 217);
+        assert_eq!(merged["pages"], 2);
+        assert_eq!(merged["caught_up"], true);
+        assert_eq!(merged["ok"], true);
+        assert_eq!(merged["page_summaries"][0]["scanned"], 200);
+    }
+
+    fn fake_page(scanned: u64, failed: u64, cursor: u64) -> Value {
+        serde_json::json!({ "ok": true, "scanned": scanned, "written": scanned - failed,
+            "failed": [], "failed_count": failed, "next_after_raw_event_id": cursor })
+    }
+
+    async fn run_drain(results: Vec<Value>, max_pages: u32) -> Value {
+        let results = std::sync::Mutex::new(results.into_iter());
+        drain_pages(100, max_pages, "next_after_raw_event_id", |_| {
+            let next = results.lock().unwrap().next().unwrap();
+            async move { Ok(next) }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn drain_stops_when_caught_up_failed_stalled_or_capped() {
+        let caught = run_drain(vec![fake_page(100, 0, 1), fake_page(3, 0, 2)], 50).await;
+        assert_eq!(
+            (caught["pages"].as_u64(), caught["stopped_reason"].as_str()),
+            (Some(2), Some("caught_up"))
+        );
+        let failed = run_drain(vec![fake_page(100, 1, 1)], 50).await;
+        assert_eq!(failed["stopped_reason"], "page_failed");
+        assert_eq!(failed["caught_up"], false);
+        let stalled = run_drain(vec![fake_page(100, 0, 5), fake_page(100, 0, 5)], 50).await;
+        assert_eq!(stalled["stopped_reason"], "no_progress");
+        let capped = run_drain(vec![fake_page(100, 0, 1), fake_page(100, 0, 2)], 2).await;
+        assert_eq!(capped["stopped_reason"], "max_pages");
+        let empty = run_drain(vec![fake_page(0, 0, 1)], 50).await;
+        assert_eq!(empty["caught_up"], true);
+    }
+
+    #[tokio::test]
+    async fn single_page_sync_output_is_unchanged() {
+        let page = fake_page(100, 0, 1);
+        assert_eq!(run_drain(vec![page.clone()], 1).await, page);
+    }
+
+    #[test]
+    fn new_cli_flags_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args);
+        let cli = parse(&[
+            "gewe-skill",
+            "messages",
+            "list",
+            "--since",
+            "2026-12-04T12:30:00+08:00",
+            "--until",
+            "2026-12-04T13:00:00+08:00",
+            "--format",
+            "text",
+            "--include-notices",
+        ])
+        .unwrap();
+        let Command::Messages {
+            command: MessagesCommand::List { filters, output },
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(filters.after.as_deref(), Some("2026-12-04T12:30:00+08:00"));
+        assert_eq!(filters.before.as_deref(), Some("2026-12-04T13:00:00+08:00"));
+        assert!(output.include_notices);
+        assert!(parse(&[
+            "gewe-skill",
+            "query",
+            "messages",
+            "--since",
+            "2026-12-04T12:30:00+08:00"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn download_and_drain_flags_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args);
+        let cli = parse(&[
+            "gewe-skill",
+            "voice",
+            "download",
+            "--message-key",
+            "k",
+            "--decode",
+            "wav",
+            "-o",
+            "/tmp/x.wav",
+        ])
+        .unwrap();
+        let Command::Voice {
+            command:
+                VoiceCommand::Download {
+                    format,
+                    repair,
+                    wait_seconds,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(format, attachment_io::VoiceAudioFormat::Wav);
+        assert!(!repair);
+        assert_eq!(wait_seconds, 60);
+        assert!(parse(&[
+            "gewe-skill",
+            "attachments",
+            "download",
+            "--message-key",
+            "k",
+            "--repair",
+            "-o",
+            "/tmp/x"
+        ])
+        .is_ok());
+        // --repair needs a message key to repair.
+        assert!(parse(&[
+            "gewe-skill",
+            "attachments",
+            "download",
+            "--sha256",
+            "ab",
+            "--repair"
+        ])
+        .is_err());
+        let cli = parse(&[
+            "gewe-skill",
+            "sync",
+            "edge",
+            "--admin-token",
+            "t",
+            "--drain",
+        ])
+        .unwrap();
+        let Command::Sync {
+            command: SyncCommand::Edge {
+                drain, max_pages, ..
+            },
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert!(drain);
+        assert_eq!(max_pages, 50);
+        assert!(parse(&[
+            "gewe-skill",
+            "sync",
+            "attachments",
+            "--admin-token",
+            "t",
+            "--drain",
+            "--max-pages",
+            "3"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "gewe-skill",
+            "conversations",
+            "list",
+            "--format",
+            "text",
+            "--limit",
+            "5"
+        ])
+        .is_ok());
     }
 }

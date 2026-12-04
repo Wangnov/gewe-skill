@@ -2679,8 +2679,72 @@ fn image_extension(mime: &str) -> &'static str {
     }
 }
 
-fn is_silk(bytes: &[u8]) -> bool {
+pub(crate) fn is_silk(bytes: &[u8]) -> bool {
     bytes.starts_with(b"#!SILK_V3") || bytes.starts_with(b"\x02#!SILK_V3")
+}
+
+/// Original voice bytes (SILK from WeChat, or anything ffmpeg reads) as 24 kHz mono 16-bit WAV,
+/// for `voice download --format wav`. A strict SILK decode is retried once with broken packets
+/// replaced by silence, so one bad frame never loses the whole message.
+pub(crate) fn decode_voice_to_wav(bytes: &[u8]) -> SendResult<Vec<u8>> {
+    let scratch = Scratch::new("voice-download")?;
+    let output = scratch.path("voice.wav");
+    if is_silk(bytes) {
+        let input = scratch.write("voice.silk", bytes)?;
+        let decode = |tolerant: bool| {
+            let mut args = os_args(["decode", "-i"]);
+            args.push(input.clone().into_os_string());
+            args.push("-o".into());
+            args.push(output.clone().into_os_string());
+            args.extend(os_args(["--wav", "--sample-rate", "24000", "--quiet"]));
+            if tolerant {
+                args.extend(os_args(["--tolerant", "silence"]));
+            }
+            run_tool(&tool("GEWE_SKILL_SILK_BIN", "rust-silk"), &args)
+        };
+        if decode(false).is_err() {
+            decode(true)?;
+        }
+    } else {
+        let input = scratch.write("voice.input", bytes)?;
+        let mut ffmpeg = os_args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]);
+        ffmpeg.push(input.into_os_string());
+        ffmpeg.extend(os_args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "pcm_s16le",
+        ]));
+        ffmpeg.push(output.clone().into_os_string());
+        run_tool(&tool("GEWE_SKILL_FFMPEG_BIN", "ffmpeg"), &ffmpeg)?;
+    }
+    let wav = fs::read(&output)?;
+    // A canonical WAV header is 44 bytes; nothing after it means no audio came out.
+    if wav.len() <= 44 {
+        return Err("语音解码后没有声音数据".into());
+    }
+    Ok(wav)
+}
+
+/// `voice download --format mp3`: decode to WAV, then let ffmpeg encode 64 kbps mono MP3.
+pub(crate) fn decode_voice_to_mp3(bytes: &[u8]) -> SendResult<Vec<u8>> {
+    let wav = decode_voice_to_wav(bytes)?;
+    let scratch = Scratch::new("voice-download-mp3")?;
+    let input = scratch.write("voice.wav", &wav)?;
+    let output = scratch.path("voice.mp3");
+    let mut ffmpeg = os_args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]);
+    ffmpeg.push(input.into_os_string());
+    ffmpeg.extend(os_args(["-vn", "-c:a", "libmp3lame", "-b:a", "64k"]));
+    ffmpeg.push(output.clone().into_os_string());
+    run_tool(&tool("GEWE_SKILL_FFMPEG_BIN", "ffmpeg"), &ffmpeg)?;
+    let mp3 = fs::read(&output)?;
+    if mp3.is_empty() {
+        return Err("ffmpeg 没有输出 MP3".into());
+    }
+    Ok(mp3)
 }
 
 /// Each SILK packet carries 20 ms: count the u16-length-prefixed packets after the header.
