@@ -22,3 +22,7 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# GitHub retired macos-14; pin Apple Silicon builds to macos-15.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"

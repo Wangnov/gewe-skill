@@ -1,9 +1,9 @@
 # macOS 用户级 memory 与 radar 部署
 
-适用 Apple Silicon。无需 sudo；默认安装固定版本 v0.1.49 的 cli 与 memory，校验 release 包 SHA-256 后安装，并仅对已校验二进制去除 quarantine。既有 env 不会被覆盖。
+适用 Apple Silicon。无需 sudo；默认安装固定版本 v0.1.50 的 cli 与 memory，校验 release 包 SHA-256 后安装，并仅对已校验二进制去除 quarantine。既有 env 不会被覆盖。
 
 ```bash
-GEWE_SKILL_VERSION=v0.1.49 scripts/install-macos-memory-release.sh
+GEWE_SKILL_VERSION=v0.1.50 scripts/install-macos-memory-release.sh
 ```
 
 默认布局：`~/srv/gewe-skill-memory/{bin,config,launchd}`，`~/srv/wechat-radar/{app,config}`，`/Volumes/DATA/gewe.noindex/gewe-skill-memory/data` 与 `wechat-radar/{state,work}`，日志在 `~/Library/Logs/gewe-skill`。目录权限 0700，env 权限 0600。数据目录、env、radar 源码需事先准备；安装器不会创建空数据库或覆盖 env。
