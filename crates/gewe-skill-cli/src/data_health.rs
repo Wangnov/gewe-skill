@@ -1,5 +1,68 @@
 use serde_json::Value;
 
+/// Whether anything still transcribes voice automatically. Servers that report `mode` know
+/// about on-ingest ASR too; older ones only expose the background worker flag.
+pub(crate) fn asr_enabled(status: &Value) -> bool {
+    let asr = &status["asr_background"];
+    match asr["mode"].as_str() {
+        Some(mode) => mode != "raw_audio_only",
+        None => asr["enabled"].as_bool().unwrap_or(true),
+    }
+}
+
+/// With ASR switched off, transcript gaps are not maintenance work: drop `asr_*` issues and
+/// recount, keeping how many were skipped as evidence.
+fn without_asr_issues(mut voice_issues: Value) -> Value {
+    let Some(issues) = voice_issues
+        .get("issues")
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return voice_issues;
+    };
+    let (asr, kept): (Vec<Value>, Vec<Value>) = issues.into_iter().partition(|issue| {
+        issue["issue_type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("asr_"))
+    });
+    let mut by_issue_type = serde_json::Map::new();
+    let mut by_action = serde_json::Map::new();
+    for issue in &kept {
+        for (map, key) in [
+            (&mut by_issue_type, "issue_type"),
+            (&mut by_action, "recommended_action"),
+        ] {
+            if let Some(name) = issue[key].as_str() {
+                let count = map.get(name).and_then(Value::as_u64).unwrap_or(0) + 1;
+                map.insert(name.to_string(), serde_json::json!(count));
+            }
+        }
+    }
+    voice_issues["issue_count"] = serde_json::json!(kept.len());
+    voice_issues["issues"] = Value::Array(kept);
+    voice_issues["by_issue_type"] = Value::Object(by_issue_type);
+    voice_issues["by_recommended_action"] = Value::Object(by_action);
+    voice_issues["asr_issues_skipped"] = serde_json::json!(asr.len());
+    voice_issues
+}
+
+/// Original-audio completeness: the voice evidence that matters when agents transcribe locally.
+fn raw_audio(status: &Value) -> Value {
+    let voice = &status["voice"];
+    if voice["raw_audio"].is_object() {
+        return voice["raw_audio"].clone();
+    }
+    // Older servers: derive it from the plain counters.
+    let messages = voice["messages"].as_i64().unwrap_or(0);
+    let missing = voice["missing_attachments"].as_i64().unwrap_or(0);
+    serde_json::json!({
+        "voice_messages": messages,
+        "with_audio": (messages - missing).max(0),
+        "missing_audio": missing,
+        "complete": missing == 0,
+    })
+}
+
 pub(crate) fn maintenance_data_health_report(
     status: Value,
     attachment_queue: Option<Value>,
@@ -8,6 +71,13 @@ pub(crate) fn maintenance_data_health_report(
     voice_limit: i64,
     edge_queue_limit: u32,
 ) -> Value {
+    let asr_enabled = asr_enabled(&status);
+    let voice_issues = if asr_enabled {
+        voice_issues
+    } else {
+        without_asr_issues(voice_issues)
+    };
+    let historical_failed_transcripts = status["voice"]["failed_transcripts"].as_u64().unwrap_or(0);
     let attachment_health = attachment_queue
         .as_ref()
         .and_then(|value| value.get("queue_health"))
@@ -135,7 +205,11 @@ pub(crate) fn maintenance_data_health_report(
             60,
             "repair_missing_voice_attachments",
             vec!["sync", "attachment-repair", "--asset-type", "voice"],
-            "some voice messages still do not have synced audio attachments",
+            if asr_enabled {
+                "some voice messages still do not have synced audio attachments"
+            } else {
+                "some voice messages do not have their original audio synced yet; ASR is off, so the raw audio is the voice evidence (voice download --message-key <key> --repair fetches one)"
+            },
             true,
         ));
     }
@@ -209,6 +283,12 @@ pub(crate) fn maintenance_data_health_report(
             "edge_queue_limit": edge_queue_limit,
         },
         "summary": {
+            "asr_enabled": asr_enabled,
+            "asr_mode": status["asr_background"]["mode"].as_str().unwrap_or(if asr_enabled { "background_asr" } else { "raw_audio_only" }),
+            "voice_raw_audio": raw_audio(&status),
+            "historical_failed_transcripts": historical_failed_transcripts,
+            "failed_transcripts_blocking": asr_enabled && historical_failed_transcripts > 0,
+            "asr_issues_skipped": voice_issues["asr_issues_skipped"].as_u64().unwrap_or(0),
             "attachment_queue_checked": edge_queue_checked,
             "attachment_queue_health": attachment_health,
             "completed_not_ingested_count": completed_not_ingested_count,
@@ -244,7 +324,8 @@ pub(crate) fn maintenance_data_health_report(
             "stale active attachment jobs are treated as attention items because a healthy queue should not keep old pending, processing, or overdue retry_scheduled jobs forever",
             "multi_job_message_key_count can be normal for attachment variants such as image hd/normal/thumb and does not block analysis by itself",
             "non-retryable unavailable or purged media may still leave known gaps even when analysis can continue",
-            "non-retryable ASR decoder failures are known transcript gaps and do not block broader analysis"
+            "non-retryable ASR decoder failures are known transcript gaps and do not block broader analysis",
+            "when asr_enabled is false (raw_audio_only), transcripts are not produced on the server: historical failed transcripts never block analysis, and agents fetch original audio with voice download --message-key <key> [--format wav] to transcribe locally"
         ]
     })
 }
@@ -306,4 +387,109 @@ fn count_voice_issues_matching(
                     .unwrap_or(true)
         })
         .count() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn status(mode: Option<&str>, enabled: bool) -> Value {
+        let mut asr = json!({ "enabled": enabled });
+        if let Some(mode) = mode {
+            asr["mode"] = json!(mode);
+        }
+        json!({
+            "asr_background": asr,
+            "voice": { "messages": 4835, "missing_attachments": 419, "failed_transcripts": 3521 }
+        })
+    }
+
+    fn voice_issues() -> Value {
+        json!({
+            "issue_count": 3,
+            "by_issue_type": { "asr_failed": 1, "asr_pending": 1, "missing_attachment": 1 },
+            "issues": [
+                { "issue_type": "asr_failed", "retryable": true, "recommended_action": "retry_asr" },
+                { "issue_type": "asr_pending", "retryable": true, "recommended_action": "transcribe_asr" },
+                { "issue_type": "missing_attachment", "retryable": true, "recommended_action": "sync_attachment" }
+            ]
+        })
+    }
+
+    fn actions(report: &Value) -> Vec<String> {
+        report["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["action"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn disabled_asr_never_recommends_asr_work() {
+        let report = maintenance_data_health_report(
+            status(Some("raw_audio_only"), false),
+            None,
+            voice_issues(),
+            true,
+            200,
+            1000,
+        );
+        let actions = actions(&report);
+        assert!(!actions.iter().any(|a| a.contains("asr")), "{actions:?}");
+        assert!(actions.contains(&"repair_missing_voice_attachments".to_string()));
+        assert_eq!(report["summary"]["asr_enabled"], false);
+        assert_eq!(report["summary"]["asr_mode"], "raw_audio_only");
+        assert_eq!(report["summary"]["historical_failed_transcripts"], 3521);
+        assert_eq!(report["summary"]["failed_transcripts_blocking"], false);
+        assert_eq!(report["summary"]["asr_issues_skipped"], 2);
+        assert_eq!(report["summary"]["asr_failed_count"], 0);
+        assert_eq!(report["summary"]["voice_raw_audio"]["missing_audio"], 419);
+        assert_eq!(report["summary"]["voice_raw_audio"]["with_audio"], 4416);
+        assert_eq!(report["overall_health"], "needs_attachment_sync");
+        assert_eq!(report["voice"]["issue_count"], 1);
+    }
+
+    #[test]
+    fn disabled_asr_with_complete_audio_is_healthy() {
+        let mut issues = voice_issues();
+        issues["issues"].as_array_mut().unwrap().pop();
+        let report =
+            maintenance_data_health_report(status(None, false), None, issues, true, 200, 1000);
+        assert_eq!(actions(&report), vec!["ready_for_analysis".to_string()]);
+        assert_eq!(report["overall_health"], "healthy");
+        assert_eq!(report["ready_for_analysis"], true);
+    }
+
+    #[test]
+    fn enabled_asr_keeps_the_old_recommendations() {
+        let report = maintenance_data_health_report(
+            status(Some("background_asr"), true),
+            None,
+            voice_issues(),
+            true,
+            200,
+            1000,
+        );
+        let actions = actions(&report);
+        assert!(
+            actions.contains(&"inspect_failed_asr".to_string()),
+            "{actions:?}"
+        );
+        assert!(
+            actions.contains(&"backfill_pending_asr".to_string()),
+            "{actions:?}"
+        );
+        assert_eq!(report["summary"]["failed_transcripts_blocking"], true);
+        assert_eq!(report["overall_health"], "needs_attention");
+    }
+
+    #[test]
+    fn asr_enabled_prefers_mode_over_flag() {
+        assert!(!asr_enabled(&status(Some("raw_audio_only"), true)));
+        assert!(asr_enabled(&status(Some("asr_on_ingest"), false)));
+        assert!(!asr_enabled(&status(None, false)));
+        assert!(asr_enabled(&json!({})));
+    }
 }
