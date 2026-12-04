@@ -516,39 +516,67 @@ async fn healthz() -> Json<HealthResponse> {
     })
 }
 
+/// Hot `maintenance status` queries. Each must be answered from an index; see
+/// `status_queries_use_indexes`.
+const SQL_MESSAGES_BY_KIND: &str = "SELECT lower(kind) AS key, COUNT(*) AS count FROM messages GROUP BY lower(kind) ORDER BY count DESC";
+const SQL_ATTACHMENTS_BY_KIND: &str = "SELECT lower(kind) AS key, COUNT(*) AS count FROM attachments GROUP BY lower(kind) ORDER BY count DESC";
+const SQL_DUPLICATE_SHA256_GROUPS: &str = "SELECT COUNT(*) AS value FROM (SELECT sha256 FROM attachments WHERE sha256 IS NOT NULL AND sha256 != '' GROUP BY sha256 HAVING COUNT(*) > 1)";
+const SQL_VOICE_MESSAGES: &str =
+    "SELECT COUNT(*) AS value FROM messages WHERE lower(kind) = 'voice'";
+const SQL_VOICE_ATTACHMENT_MESSAGES: &str =
+    "SELECT COUNT(DISTINCT message_key) AS value FROM attachments WHERE lower(kind) = 'voice'";
+const SQL_VOICE_MISSING_AUDIO: &str = "SELECT COUNT(*) AS value FROM messages m WHERE lower(m.kind) = 'voice' AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_key = m.message_key AND lower(a.kind) = 'voice')";
+const SQL_VOICE_READY_WITHOUT_TRANSCRIPT: &str = "SELECT COUNT(*) AS value FROM messages m WHERE lower(m.kind) = 'voice' AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_key = m.message_key AND lower(a.kind) = 'voice') AND NOT EXISTS (SELECT 1 FROM voice_transcripts vt WHERE vt.message_key = m.message_key AND vt.status = 'completed')";
+
 async fn maintenance_status(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let started = std::time::Instant::now();
     let db = &state.db;
     let voice_backfill = voice_backfill_config();
-    Ok(Json(json!({
+    let auto_transcribe = auto_voice_transcribe_enabled();
+    let voice_messages = scalar_i64(db, SQL_VOICE_MESSAGES).await?;
+    let missing_voice_audio = scalar_i64(db, SQL_VOICE_MISSING_AUDIO).await?;
+    let failed_transcripts = scalar_i64(
+        db,
+        "SELECT COUNT(*) AS value FROM voice_transcripts WHERE status = 'failed'",
+    )
+    .await?;
+    let asr = asr_mode(voice_backfill.enabled, auto_transcribe);
+    let mut status = json!({
         "ok": true,
         "service": "gewe-skill-memory",
         "generated_at": now_iso(),
         "messages": {
             "total": scalar_i64(db, "SELECT COUNT(*) AS value FROM messages").await?,
             "conversations": scalar_i64(db, "SELECT COUNT(DISTINCT conversation_id) AS value FROM messages WHERE conversation_id IS NOT NULL AND conversation_id != ''").await?,
-            "by_kind": count_map(db, "SELECT lower(kind) AS key, COUNT(*) AS count FROM messages GROUP BY lower(kind) ORDER BY count DESC").await?,
+            "by_kind": count_map(db, SQL_MESSAGES_BY_KIND).await?,
             "oldest_received_at": scalar_text(db, "SELECT MIN(received_at) AS value FROM messages").await?,
             "newest_received_at": scalar_text(db, "SELECT MAX(received_at) AS value FROM messages").await?,
         },
         "attachments": {
             "total": scalar_i64(db, "SELECT COUNT(*) AS value FROM attachments").await?,
-            "by_kind": count_map(db, "SELECT lower(kind) AS key, COUNT(*) AS count FROM attachments GROUP BY lower(kind) ORDER BY count DESC").await?,
+            "by_kind": count_map(db, SQL_ATTACHMENTS_BY_KIND).await?,
             "messages_with_attachments": scalar_i64(db, "SELECT COUNT(DISTINCT message_key) AS value FROM attachments").await?,
-            "duplicate_sha256_groups": scalar_i64(db, "SELECT COUNT(*) AS value FROM (SELECT sha256 FROM attachments WHERE sha256 IS NOT NULL AND sha256 != '' GROUP BY sha256 HAVING COUNT(*) > 1)").await?,
+            "duplicate_sha256_groups": scalar_i64(db, SQL_DUPLICATE_SHA256_GROUPS).await?,
             "missing_object_key": scalar_i64(db, "SELECT COUNT(*) AS value FROM attachments WHERE object_key IS NULL OR object_key = ''").await?,
             "missing_sha256": scalar_i64(db, "SELECT COUNT(*) AS value FROM attachments WHERE sha256 IS NULL OR sha256 = ''").await?,
             "newest_created_at": scalar_text(db, "SELECT MAX(created_at) AS value FROM attachments").await?,
         },
         "voice": {
-            "messages": scalar_i64(db, "SELECT COUNT(*) AS value FROM messages WHERE lower(kind) = 'voice'").await?,
-            "messages_with_voice_attachment": scalar_i64(db, "SELECT COUNT(DISTINCT message_key) AS value FROM attachments WHERE lower(kind) = 'voice'").await?,
-            "missing_attachments": scalar_i64(db, "SELECT COUNT(*) AS value FROM messages m WHERE lower(m.kind) = 'voice' AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_key = m.message_key AND lower(a.kind) = 'voice')").await?,
-            "ready_without_completed_transcript": scalar_i64(db, "SELECT COUNT(*) AS value FROM messages m WHERE lower(m.kind) = 'voice' AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_key = m.message_key AND lower(a.kind) = 'voice') AND NOT EXISTS (SELECT 1 FROM voice_transcripts vt WHERE vt.message_key = m.message_key AND vt.status = 'completed')").await?,
+            "messages": voice_messages,
+            "messages_with_voice_attachment": scalar_i64(db, SQL_VOICE_ATTACHMENT_MESSAGES).await?,
+            "missing_attachments": missing_voice_audio,
+            "ready_without_completed_transcript": scalar_i64(db, SQL_VOICE_READY_WITHOUT_TRANSCRIPT).await?,
             "transcripts_by_status": count_map(db, "SELECT lower(status) AS key, COUNT(*) AS count FROM voice_transcripts GROUP BY lower(status) ORDER BY count DESC").await?,
-            "failed_transcripts": scalar_i64(db, "SELECT COUNT(*) AS value FROM voice_transcripts WHERE status = 'failed'").await?,
+            "failed_transcripts": failed_transcripts,
             "newest_transcript_at": scalar_text(db, "SELECT MAX(updated_at) AS value FROM voice_transcripts").await?,
+            "raw_audio": raw_audio_summary(voice_messages, missing_voice_audio),
+            "asr_mode": asr,
+            // Historical ASR failures only matter while something still transcribes in the background.
+            "failed_transcripts_blocking": asr != "raw_audio_only" && failed_transcripts > 0,
         },
         "asr_background": {
+            "mode": asr,
+            "auto_transcribe_on_attachment": auto_transcribe,
             "enabled": voice_backfill.enabled,
             "interval_seconds": voice_backfill.interval.as_secs(),
             "limit": voice_backfill.limit,
@@ -578,7 +606,38 @@ async fn maintenance_status(State(state): State<SharedState>) -> Result<Json<Val
             "oldest_create_time": scalar_text(db, "SELECT MIN(create_time_iso) AS value FROM sns_posts").await?,
             "newest_create_time": scalar_text(db, "SELECT MAX(create_time_iso) AS value FROM sns_posts").await?,
         }
-    })))
+    });
+    status["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    Ok(Json(status))
+}
+
+/// `raw_audio_only`: no background or on-ingest ASR; voice evidence is the original audio,
+/// which agents download (`voice download`) and transcribe themselves.
+fn asr_mode(background_enabled: bool, auto_transcribe: bool) -> &'static str {
+    match (background_enabled, auto_transcribe) {
+        (false, false) => "raw_audio_only",
+        (true, _) => "background_asr",
+        (false, true) => "asr_on_ingest",
+    }
+}
+
+// Message counts stay far below 2^52, so the f64 ratio is exact enough.
+#[allow(clippy::cast_precision_loss)]
+fn raw_audio_summary(voice_messages: i64, missing: i64) -> Value {
+    let with_audio = (voice_messages - missing).max(0);
+    let coverage = if voice_messages > 0 {
+        // Four decimals are plenty for a ratio shown to agents.
+        (with_audio as f64 / voice_messages as f64 * 10_000.0).round() / 10_000.0
+    } else {
+        1.0
+    };
+    json!({
+        "voice_messages": voice_messages,
+        "with_audio": with_audio,
+        "missing_audio": missing,
+        "coverage": coverage,
+        "complete": missing == 0,
+    })
 }
 
 async fn scalar_i64(db: &SqlitePool, sql: &str) -> Result<i64, ApiError> {
@@ -4585,6 +4644,24 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     (!value.is_empty()).then_some(value.to_string())
 }
 
+/// Expression indexes for `lower(kind)` filters. Without them `maintenance status` scanned all
+/// 1.25M message rows (7 GB, mostly `message_json`) several times: 85 s on 2026-12-04.
+/// - `idx_messages_lower_kind`: covers `GROUP BY lower(kind)` counts and the voice
+///   `EXISTS`/`NOT EXISTS` attachment checks, which also need `message_key`.
+/// - `idx_messages_kind_instant`: `--kind` / voice lists ordered by time, the same shape as
+///   `idx_messages_instant` with the kind in front.
+pub(crate) const MESSAGE_KIND_INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS idx_messages_lower_kind ON messages(lower(kind), message_key)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_kind_instant ON messages(lower(kind), julianday(received_at), id)",
+];
+
+/// Attachment lookups by kind (status counts, voice checks) and by sha256 (downloads and the
+/// duplicate-sha256 count), which used to scan every attachment row.
+pub(crate) const ATTACHMENT_LOOKUP_INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS idx_attachments_lower_kind_msgkey ON attachments(lower(kind), message_key)",
+    "CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256)",
+];
+
 async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("PRAGMA journal_mode = WAL").execute(db).await?;
     sqlx::query("PRAGMA foreign_keys = ON").execute(db).await?;
@@ -4642,6 +4719,9 @@ async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at DESC)")
         .execute(db)
         .await?;
+    for sql in MESSAGE_KIND_INDEXES {
+        sqlx::query(sql).execute(db).await?;
+    }
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS chatroom_snapshots (
@@ -4803,6 +4883,9 @@ async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+    for sql in ATTACHMENT_LOOKUP_INDEXES {
+        sqlx::query(sql).execute(db).await?;
+    }
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS voice_transcripts (
@@ -5243,5 +5326,123 @@ mod tests {
             sns_resolved_contact_from_detail("jyc20011206", &detail).expect("detail resolves");
         assert_eq!(detail_resolved.target_wxid, "v3_abc@stranger");
         assert!(looks_like_sns_fetch_id(&detail_resolved.target_wxid));
+    }
+
+    async fn query_plan(db: &SqlitePool, sql: &str) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(&explain);
+        for _ in 0..sql.matches('?').count() {
+            query = query.bind("voice");
+        }
+        query
+            .fetch_all(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    }
+
+    async fn empty_db() -> SqlitePool {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_db(&db).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn status_queries_use_indexes() {
+        let db = empty_db().await;
+        for sql in [
+            SQL_MESSAGES_BY_KIND,
+            SQL_ATTACHMENTS_BY_KIND,
+            SQL_DUPLICATE_SHA256_GROUPS,
+            SQL_VOICE_MESSAGES,
+            SQL_VOICE_ATTACHMENT_MESSAGES,
+            SQL_VOICE_MISSING_AUDIO,
+            SQL_VOICE_READY_WITHOUT_TRANSCRIPT,
+        ] {
+            let plan = query_plan(&db, sql).await;
+            assert!(
+                // "SCAN (subquery-N)" walks an already-indexed intermediate result.
+                plan.iter().all(|step| !step.starts_with("SCAN ")
+                    || step.contains("INDEX")
+                    || step.starts_with("SCAN (subquery")),
+                "{sql} scans a table: {plan:?}"
+            );
+        }
+        // Either lower(kind) index answers the count; SQLite only revisits the table once per
+        // group to print the key (DeferredSeek), not once per message.
+        let by_kind = query_plan(&db, SQL_MESSAGES_BY_KIND).await.join(" | ");
+        assert!(
+            by_kind.contains("idx_messages_lower_kind")
+                || by_kind.contains("idx_messages_kind_instant"),
+            "{by_kind}"
+        );
+        let missing = query_plan(&db, SQL_VOICE_MISSING_AUDIO).await.join(" | ");
+        assert!(missing.contains("(<expr>=?)"), "{missing}");
+        assert!(
+            missing.contains("SEARCH a USING") && missing.contains("INDEX"),
+            "{missing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kind_filtered_lists_and_sha256_downloads_use_indexes() {
+        let db = empty_db().await;
+        let list = query_plan(
+            &db,
+            "SELECT id, received_at, message_json FROM messages WHERE 1 = 1 AND lower(kind) = lower(?) ORDER BY julianday(received_at) DESC, id DESC LIMIT 5",
+        )
+        .await
+        .join(" | ");
+        assert!(list.contains("idx_messages_kind_instant"), "{list}");
+        assert!(!list.contains("TEMP B-TREE"), "{list}");
+        let download = query_plan(
+            &db,
+            "SELECT object_key, mime_type FROM attachments WHERE sha256 = ? ORDER BY id DESC LIMIT 1",
+        )
+        .await
+        .join(" | ");
+        assert!(download.contains("idx_attachments_sha256"), "{download}");
+    }
+
+    #[tokio::test]
+    async fn index_migration_is_idempotent() {
+        let db = empty_db().await;
+        init_db(&db).await.unwrap();
+        let names: Vec<String> = sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_messages_lower_kind', 'idx_messages_kind_instant', 'idx_attachments_lower_kind_msgkey', 'idx_attachments_sha256') ORDER BY name",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("name"))
+        .collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+    }
+
+    #[test]
+    fn asr_mode_reports_raw_audio_only_when_every_asr_path_is_off() {
+        assert_eq!(asr_mode(false, false), "raw_audio_only");
+        assert_eq!(asr_mode(true, false), "background_asr");
+        assert_eq!(asr_mode(true, true), "background_asr");
+        assert_eq!(asr_mode(false, true), "asr_on_ingest");
+    }
+
+    #[test]
+    fn raw_audio_summary_counts_coverage() {
+        let summary = raw_audio_summary(4835, 419);
+        assert_eq!(summary["with_audio"], 4416);
+        assert_eq!(summary["missing_audio"], 419);
+        assert_eq!(summary["complete"], false);
+        assert!((summary["coverage"].as_f64().unwrap() - 0.9133).abs() < 1e-9);
+        let empty = raw_audio_summary(0, 0);
+        assert_eq!(empty["coverage"], 1.0);
+        assert_eq!(empty["complete"], true);
     }
 }
