@@ -47,7 +47,10 @@ while ((command_index < ${#args[@]})); do
 done
 local_output=""
 file_command=false
+# Binary/file commands: the remote CLI writes to stdout ('-') and this script saves locally.
+# attachments download [--repair] / voice download [--format wav|mp3] [--repair] / sns export.
 if [[ "${args[command_index]:-}" == attachments && "${args[command_index+1]:-}" == download ]] ||
+   [[ "${args[command_index]:-}" == voice && "${args[command_index+1]:-}" == download ]] ||
    [[ "${args[command_index]:-}" == sns && "${args[command_index+1]:-}" == export ]]; then
   file_command=true
   for ((i=command_index+2; i<${#args[@]}; i++)); do
@@ -130,9 +133,11 @@ fi
 quote "$remote_env"; remote_script="set -a; . $REPLY; set +a; "
 if [[ -n "${TZ:-}" ]]; then quote "$TZ"; remote_script+="export TZ=$REPLY; "; fi
 if $file_command; then
-  # 旧 CLI 会把 '-' 当服务器文件名，先只读检查能力，避免写错位置。
-  quote "$remote_cli"
-  remote_script+="case \$( $REPLY attachments download --help ) in *--message-key*) ;; *) printf '%s\\n' '远端 CLI 尚不支持 stdout 下载/导出，请先升级；没有写入服务器输出文件。' >&2; exit 2 ;; esac; "
+  # 旧 CLI 会把 '-' 当服务器文件名，或根本没有该子命令：先只读检查能力，避免写错位置。
+  quote "$remote_cli"; capability_cli="$REPLY"
+  quote "${args[command_index]}"; capability_cli+=" $REPLY"
+  quote "${args[command_index+1]}"; capability_cli+=" $REPLY"
+  remote_script+="case \$( $capability_cli --help 2>/dev/null ) in *--output*) ;; *) printf '%s\\n' '远端 CLI 尚不支持该命令的 stdout 下载/导出，请先升级；没有写入服务器输出文件。' >&2; exit 2 ;; esac; "
 fi
 quote "$remote_cli"; remote_script+="exec $REPLY"
 if ! $text_format && ! $json_requested; then remote_script+=' --json'; fi
@@ -155,7 +160,8 @@ ssh_args=(-T -o BatchMode=yes -o "ConnectTimeout=${GEWE_SSH_CONNECT_TIMEOUT:-25}
 if [[ "${GEWE_SSH_MUX:-1}" != 0 ]]; then
   control_dir="${GEWE_SSH_CONTROL_DIR:-$HOME/.ssh/cm}"
   if mkdir -p "$control_dir" 2>/dev/null && chmod 700 "$control_dir" 2>/dev/null; then
-    ssh_args+=(-o ControlMaster=auto -o "ControlPath=$control_dir/gewe-%C" -o ControlPersist=10m)
+    # Agent 会话里命令间隔常超过 10 分钟，默认保持 30 分钟；主连接失效时 ssh 会自动直连。
+    ssh_args+=(-o ControlMaster=auto -o "ControlPath=$control_dir/gewe-%C" -o "ControlPersist=${GEWE_SSH_PERSIST:-30m}")
   fi
 fi
 if $file_command && [[ -n "$local_output" && "$local_output" != - ]]; then

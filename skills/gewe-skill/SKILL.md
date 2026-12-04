@@ -40,14 +40,25 @@ gewe query messages --conversation '测试群' --q '关键词' --limit 50 --form
 
 人名命中好友且有对应私聊时，默认优先私聊；群名精确命中仍选群。`--dm` 只解析已有私聊，无私聊时返回 `dm_conversation_unresolved`，不会转到该人所在的群。候选按实体合并，`sources` 汇集来源，`chatroom_ids` 保留群范围。未解析时用 JSON 检查候选和名称，不要自行扩大查询范围。
 
-`--after` 是接收时间下界，包含边界；`--before` 不包含边界。默认 `--order desc` 返回范围内**最新 N 条**；需要从起点读起时使用 `--order asc`，返回范围内**最早 N 条**。文本最后一行说明选择规则、时间范围、更早/更晚是否有未返回消息、翻页参数和附件缺失条数；更早/更晚均指同一筛选范围内的消息，翻页须保留原会话、发送者、关键词和时间条件。
+`--after`（别名 `--since`）是接收时间下界，包含边界；`--before`（别名 `--until`）不包含边界。默认 `--order desc` 返回范围内**最新 N 条**；需要从起点读起时使用 `--order asc`，返回范围内**最早 N 条**。文本最后一行说明选择规则、时间范围、更早/更晚是否有未返回消息、翻页参数和附件缺失条数；更早/更晚均指同一筛选范围内的消息，翻页须保留原会话、发送者、关键词和时间条件。
 
 ```bash
 gewe query messages --conversation '测试好友' --dm --after '2026-10-13T00:00:00+08:00' --order asc --limit 50 --format text
 gewe query messages --conversation-id 'wxid_test_friend' --after '2026-10-13T00:00:00+08:00' --order desc --cursor '<返回的 cursor>' --format text
 ```
 
-时间默认使用 `Asia/Shanghai`，可用 `--timezone UTC` 或本机 `TZ` 覆盖。消息时间和筛选都以 `received_at` 为准，接收时间可能晚于微信发送时间。文本每条一行，使用有效显示名，自发消息显示“我”；图片、文件、引用、语音等显示简短标记，系统入群/改名消息显示人话。语音“未转写”不代表没有音频。
+时间默认使用 `Asia/Shanghai`，可用 `--timezone UTC` 或本机 `TZ` 覆盖。消息时间和筛选都以 `received_at` 为准，接收时间可能晚于微信发送时间。文本每条一行，使用有效显示名，自发消息显示“我”；图片、文件、引用、语音等显示简短标记，系统入群/改名消息显示人话。语音“未转写”不代表没有音频（后台转写已停用，见“语音”一节）。
+
+文本输出的三个约定：
+
+- 文件、图片、语音、视频行尾带 `[key=<message_key>]`，可直接复制给 `attachments download` 或 `voice download`。
+- 微信对同一个共享文件会推两条：带附件的 `file` 和不带附件的 `filenotice`。文本默认折叠与 `file` 配对的 `filenotice`（按 `overwrite_newmsgid` 或同发送者、同标题、同大小、2 分钟内配对），摘要行注明折叠条数；没有配对的单独通知显示为 `[文件通知 标题]`。需要看全部原始行时加 `--include-notices`；JSON 始终保留全部原始消息。
+- 摘要行之后一行报告全库新鲜度，如 `全库最新：2026-12-04 17:35（滞后 1 分钟）`；超过 5 分钟没有新消息入库会带【注意】，若预期应有新消息，先 `gewe sync edge --drain` 追平再读。JSON 对应非破坏性字段 `memory_freshness`（`newest_received_at`、`lag_seconds`、`stale`）。
+
+```bash
+gewe messages list --conversation-id 'wxid_test_friend' --since '2026-12-04T12:30:00+08:00' --format text
+gewe messages list --conversation-id 'test_group@chatroom' --since '2026-12-04T12:30:00+08:00' --format text --include-notices
+```
 
 需要单条消息的稳定键或原始字段时，切到 JSON：
 
@@ -173,9 +184,12 @@ When analyzing, distinguish stored facts from inference. Likes and comments are 
 Use this when the user names a vague group or asks what data exists:
 
 ```bash
+gewe conversations list --format text --limit 20
 gewe-skill --json conversations list --limit 100
 gewe-skill --json identity resolve --q '<name from user>' --limit 10
 ```
+
+`--format text` 每行一个会话：最新时间、会话 ID、名称、最新预览，按最新消息倒序对齐。
 
 Prefer `identity resolve` over keyword search for names. If multiple candidates remain, report the candidates and do not guess.
 
@@ -210,7 +224,14 @@ gewe attachments list --message-key '<message_key>'
 gewe attachments download --message-key '<message_key>' --index 1 -o ./附件.jpg
 ```
 
-尚无附件记录且用户需要该媒体时，定向补拉这一条并等待最多 180 秒：
+尚无附件记录且用户需要该媒体时，一步完成“定向补拉再下载”（默认最多等 60 秒，可用 `--wait-seconds` 调整）：
+
+```bash
+gewe attachments download --message-key '<message_key>' --repair -o ./附件.jpg
+gewe attachments download --message-key '<message_key>' --repair --wait-seconds 180 -o ./附件.pdf
+```
+
+本地已有附件时 `--repair` 不做任何补拉，直接下载。补拉报告在写本机文件时并入输出 JSON 的 `repair` 字段，`-o -` 时写到 stderr，stdout 仍只有附件字节。也可以分两步：
 
 ```bash
 gewe sync attachment-repair --message-key '<message_key>' --wait-seconds 180
@@ -230,40 +251,34 @@ gewe maintenance reclassify-appmsg --dry-run
 gewe maintenance backfill-exact-msg-ids --dry-run
 ```
 
-## Voice and transcripts
+## 语音：保留原音频，本地自转写
 
-Voice messages have two stages: the callback message may exist before the audio file is available. Always check voice availability before relying on voice content:
+记忆服务**已停用后台 ASR**（`codex-asr` 不再自动转写，`GEWE_SKILL_ASR_BACKGROUND_ENABLED=false`、`GEWE_SKILL_AUTO_TRANSCRIBE_VOICE=false`）。语音证据就是原音频：需要语音内容时，把原音频拉到本机，用本地模型听写。历史转写记录仍保留在库里，可照常读取。
+
+先看语音是否已有原音频：
 
 ```bash
 gewe-skill --json voice list --conversation-id '<conversation_id>' --limit 20
 gewe-skill --json voice list --conversation-id '<conversation_id>' --missing-only --limit 20
 ```
 
-Interpret `availability` like this:
+`availability` 为 `missing_attachment` 表示语音消息在，但原音频还没同步；其余状态（`ready`、`transcribed`、`failed`）都说明原音频已在库里，可以下载。
 
-- `missing_attachment`: the voice message exists, but the audio bytes are not in the attachment library yet.
-- `ready`: the audio bytes are available and can be transcribed.
-- `transcribed`: a transcript is already stored.
-- `failed`: transcription was attempted and failed; inspect `error`.
-
-Transcribe only bounded windows. This may call a paid or quota-limited ASR provider:
+下载原音频（默认原样字节，微信语音通常是 Tencent SILK v3）；需要通用格式时用 `--format wav|mp3`（别名 `--decode`），由 Mac mini 上的 rust-silk + ffmpeg 解码，WAV 为 24 kHz 单声道 16 bit：
 
 ```bash
-gewe-skill --json voice transcribe --message-key '<message_key>' --provider codex-asr --language zh
-gewe-skill --json voice warm --conversation-id '<conversation_id>' --limit 10 --provider codex-asr --language zh
+gewe voice download --message-key '<message_key>' -o ./语音.silk
+gewe voice download --message-key '<message_key>' --format wav -o ./语音.wav
+gewe voice download --message-key '<message_key>' --decode mp3 -o ./语音.mp3
+gewe voice download --message-key '<message_key>' --format wav --repair -o ./语音.wav
+gewe voice download --message-key '<message_key>' --format wav -o - > ./语音.wav
 ```
 
-Supported providers are `codex-asr` and `cloudflare`. Prefer `codex-asr` when available because it is self-hosted and better suited for higher-volume private WeChat voice messages. Use Cloudflare only for small bounded batches unless the user approves the quota/cost tradeoff.
+`--repair` 在原音频缺失时先定向补拉这一条再下载；补拉也拿不到时会给出 edge 的状态和最近错误。写本机文件时输出 JSON 含 `sha256`、`raw_size_bytes`、`format`、`size_bytes`。文本消息里语音行尾的 `[key=...]` 就是这里要的 `message_key`。
 
-The memory service may auto-transcribe voice attachments when they are synced. Do not assume every ready voice already has a transcript: if the ASR service was temporarily unavailable, run a bounded warm pass before analysis:
+已知限制（2026-12-04 查实）：自 2026-11-24 20:04（北京时间）起，GeWe `downloadVoice` 对新语音统一返回 `cdn: server retcode=-2`，edge 队列里这些语音任务为 `failed`。这是上游下载失败，不是本地同步漏了；对这类消息说明“语音原音频暂不可得”，不要循环重试。
 
-```bash
-gewe-skill --json voice warm --conversation-id '<conversation_id>' --limit 20 --provider codex-asr
-```
-
-`voice warm` is idempotent. It keeps completed transcripts, retries failed transcripts, and skips messages that still lack attachments.
-
-Voice transcription is content-deduplicated. If two voice messages point to the same downloaded attachment `sha256`, the memory service reuses the existing successful transcript for the same provider and language instead of calling ASR again. Message-level transcript records are still written so each chat message remains independently explainable.
+旧的服务端转写命令（`voice transcribe`、`voice warm`、`maintenance voice-repair`、`maintenance asr-backfill`）仍在，但会调用 `codex-asr` 等外部 ASR；只有用户明确要求服务端转写时才用。
 
 ## Trusted maintenance path
 
@@ -278,6 +293,8 @@ Before broad media, file, or voice analysis, prefer the Agent-oriented readiness
 ```bash
 gewe-skill --json maintenance data-health --with-edge-queue
 ```
+
+ASR 停用时（`maintenance status` 的 `asr_background.mode=raw_audio_only`，`data-health` 的 `summary.asr_enabled=false`），历史 `failed_transcripts` 只作为 `historical_failed_transcripts` 汇报，`failed_transcripts_blocking=false`，`next_actions` 不再推荐 `voice-repair` 或 `asr-backfill`。语音的关注点是原音频完整性：看 `status.voice.raw_audio`（`voice_messages`、`with_audio`、`missing_audio`、`coverage`）与 `summary.voice_raw_audio`。
 
 If it reports `stale_active_attachment_count` greater than zero, run the recommended bounded `sync attachment-requeue` before concluding that the queue is merely waiting. A healthy queue may have short-lived active jobs, but old pending, processing, or overdue retry-scheduled jobs are treated as stale maintenance items.
 
@@ -300,7 +317,7 @@ gewe-skill --json maintenance identity-backfill --event-limit 500 --max-chatroom
 
 This first refreshes only chatrooms seen in recent events, then refreshes only still-missing wxids. Do not use broad full-contact refresh unless the user explicitly approves the larger GeWe request surface.
 
-If `voice.ready_without_completed_transcript` is greater than zero, run a bounded ASR backfill:
+Only when server-side ASR is enabled again (`asr_background.mode` is not `raw_audio_only`) and `voice.ready_without_completed_transcript` is greater than zero, run a bounded ASR backfill:
 
 ```bash
 gewe-skill --json maintenance voice-issues --with-edge-queue --limit 50
@@ -338,9 +355,13 @@ Use these only for trusted ingest, sync, or repair workflows:
 gewe-skill --json ingest normalize --file callback.json --received-at 2026-05-26T00:00:00.000Z
 gewe-skill --json ingest file --file callback.json --received-at 2026-05-26T00:00:00.000Z
 gewe-skill --json sync edge --limit 100
+gewe-skill --json sync edge --limit 200 --drain
+gewe-skill --json sync attachments --by-completed --limit 200 --drain --max-pages 20
 gewe-skill --json sync attachment-repair --sync-limit 50
 gewe-skill --json sync chatroom-events --limit 500
 ```
+
+`--drain` 让 `sync edge` / `sync attachments` 一次调用自动翻页直到追平（某页 `scanned` 小于 `--limit` 或为 0），最多 `--max-pages` 页（默认 50）。汇总 JSON 保留单页的全部字段（计数求和，`after_*` 取首页，`next_after_*` 与游标取末页），另加 `pages`、`caught_up`、`stopped_reason`（`caught_up`、`page_failed`、`no_progress`、`max_pages`）与 `page_summaries`。遇到失败页立即停止，游标不会越过失败太远。不加 `--drain` 时输出与旧版完全一致。
 
 ## Raw escape hatch
 
