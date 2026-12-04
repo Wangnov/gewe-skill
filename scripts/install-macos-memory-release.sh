@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_DIR="$ROOT_DIR/crates/gewe-skill-memory/deploy/macos"
-VERSION="${GEWE_SKILL_VERSION:-v0.1.48}"
+VERSION="${GEWE_SKILL_VERSION:-v0.1.49}"
 REPO="${GEWE_SKILL_RELEASE_REPO:-Wangnov/gewe-skill}"
 PREFIX="${GEWE_SKILL_INSTALL_DIR:-$HOME/srv/gewe-skill-memory}"
 RADAR_PREFIX="${GEWE_SKILL_RADAR_DIR:-$HOME/srv/wechat-radar}"
@@ -16,7 +16,7 @@ PYTHON="${GEWE_SKILL_PYTHON:-/opt/homebrew/bin/python3}"
 activate=false
 case "${1:-}" in
   --activate) activate=true ;;
-  --help|-h) echo '用法：GEWE_SKILL_VERSION=v0.1.48 install-macos-memory-release.sh [--activate]；默认仅安装并暂存。'; exit 0 ;;
+  --help|-h) echo '用法：GEWE_SKILL_VERSION=v0.1.49 install-macos-memory-release.sh [--activate]；默认仅安装并暂存。'; exit 0 ;;
   '') ;;
   *) exit 64 ;;
 esac
